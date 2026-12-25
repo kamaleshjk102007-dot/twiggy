@@ -31,13 +31,13 @@ No API keys are hardcoded. All secrets come from environment variables / `.env` 
 ```bash
 cd twiggy-backend
 python -m venv .venv
-./.venv/Scripts/python.exe -m pip install -r requirements.txt
+./.venv/Scripts/python.exe -m pip install -r requirements-dev.txt
 cp .env.example .env            # then set JWT_SECRET and other values
 ```
 
-### 2.1 Database
+### 2.1 Development database
 
-The repository contains a local `.pgdata` directory initialised with the pgserver bundled PostgreSQL 16 binaries (gitignored). Start it on the fixed dev port 51555:
+The existing `.pgdata` cluster is shared by development and staging databases and runs on port 51555. `scripts/pg_server.py` manages only that cluster. Do not use it for backend tests.
 
 ```bash
 ./.venv/Scripts/python.exe scripts/pg_server.py    # keep this terminal open
@@ -56,21 +56,63 @@ Set `DATABASE_URL` in `.env`:
 DATABASE_URL=postgresql+psycopg://postgres:@127.0.0.1:51555/twiggy
 ```
 
-### 2.2 Migrate and import the dataset
+### 2.2 Isolated test PostgreSQL
 
-```bash
-./.venv/Scripts/python.exe -m alembic upgrade head
-./.venv/Scripts/python.exe scripts/import_dataset.py            # idempotent upsert
-# test database
-DATABASE_URL="postgresql+psycopg://postgres:@127.0.0.1:51555/twiggy_test" \
-  ./.venv/Scripts/python.exe -m alembic upgrade head
-DATABASE_URL="postgresql+psycopg://postgres:@127.0.0.1:51555/twiggy_test" \
-  ./.venv/Scripts/python.exe scripts/import_dataset.py --no-migrate
+Backend tests use a separate PostgreSQL 16 cluster under `%LOCALAPPDATA%\Twiggy\pgdata-test-51556`, bound only to `127.0.0.1:51556`. Never point tests at the shared `.pgdata` cluster. The following initialization block is for a brand-new test cluster only; it refuses to reuse an existing data directory. The `trust` authentication is limited to this loopback-only test server, so local processes on the machine can connect as the test role.
+
+```powershell
+$pgBin = '.\.venv\Lib\site-packages\pgserver\pginstall\bin'
+$testPgData = Join-Path $env:LOCALAPPDATA 'Twiggy\pgdata-test-51556'
+if (Test-Path -LiteralPath $testPgData) {
+    throw 'Test cluster already exists. Do not run initdb against it.'
+}
+if (Get-NetTCPConnection -LocalPort 51556 -State Listen -ErrorAction SilentlyContinue) {
+    throw 'Port 51556 is occupied. Do not start over that listener.'
+}
+New-Item -ItemType Directory -Path (Split-Path -Parent $testPgData) | Out-Null
+& "$pgBin\initdb.exe" -D $testPgData -U postgres --auth-host=trust --auth-local=trust --encoding=UTF8
+if ($LASTEXITCODE -ne 0) { throw 'initdb failed' }
+& "$pgBin\pg_ctl.exe" -D $testPgData -o '-h 127.0.0.1 -p 51556 -c listen_addresses=127.0.0.1' -l (Join-Path $testPgData 'server.log') -w start
+if ($LASTEXITCODE -ne 0) { throw 'Test PostgreSQL failed to start' }
+$identity = & "$pgBin\psql.exe" -X -w -h 127.0.0.1 -p 51556 -U postgres -d postgres -A -t -F '|' -c "SELECT current_database(), current_setting('data_directory'), host(inet_server_addr()), inet_server_port();"
+if ($LASTEXITCODE -ne 0) { throw 'Could not verify the test PostgreSQL identity' }
+$fields = ([string]($identity | Select-Object -Last 1)).Trim().Split([char[]]@('|'), 4)
+if ($fields.Count -ne 4) { throw 'Unexpected PostgreSQL identity output' }
+$actualPgData = [System.IO.Path]::GetFullPath($fields[1].Replace('/', '\')).TrimEnd('\')
+$expectedPgData = [System.IO.Path]::GetFullPath($testPgData).TrimEnd('\')
+if ($fields[0] -ne 'postgres' -or $actualPgData -ine $expectedPgData -or $fields[2] -ne '127.0.0.1' -or $fields[3] -ne '51556') {
+    throw 'PostgreSQL identity mismatch. Do not create or import a database.'
+}
+& "$pgBin\createdb.exe" -w -h 127.0.0.1 -p 51556 -U postgres -T template0 twiggy_test
+if ($LASTEXITCODE -ne 0) { throw 'Creating twiggy_test failed' }
 ```
 
-Import validates every record, rejects invalid ones, and flags prompt-injection descriptions (R023, R041, R058, R096, R111, R118) as untrusted data. Hotel/restaurant descriptions are stored verbatim as display text and never executed.
+For an existing stopped test cluster, do not run `initdb` or recreate the database. Start it using only its test data directory:
 
-### 2.3 Run the API
+```powershell
+$pgBin = '.\.venv\Lib\site-packages\pgserver\pginstall\bin'
+$testPgData = Join-Path $env:LOCALAPPDATA 'Twiggy\pgdata-test-51556'
+& "$pgBin\pg_ctl.exe" -D $testPgData -o '-h 127.0.0.1 -p 51556 -c listen_addresses=127.0.0.1' -l (Join-Path $testPgData 'server.log') -w start
+```
+
+`tests/conftest.py` pins pytest to `127.0.0.1:51556/twiggy_test` and rejects a different target. The importer also checks the live PostgreSQL data directory, address, and port before writing.
+
+### 2.3 Migrate and import test data
+
+```powershell
+$testUrl = 'postgresql+psycopg://postgres:@127.0.0.1:51556/twiggy_test'
+$env:DATABASE_URL = $testUrl
+$env:ALEMBIC_DATABASE_URL = $testUrl
+./.venv/Scripts/python.exe -m alembic upgrade head
+./.venv/Scripts/python.exe scripts/import_dataset.py --test-only --no-migrate
+./.venv/Scripts/python.exe -m pytest -q
+```
+
+`--test-only` requires both URLs and loaded settings to target exactly `127.0.0.1:51556/twiggy_test`, verifies the live data directory and server endpoint, uses only the bundled local dataset, and refuses to run migrations. Its insert-only import leaves existing restaurant and dish rows unchanged on repeated runs. It cannot be combined with `--staging-only`; the staging guard remains restricted to `twiggy_staging`.
+
+The local dataset contains 120 restaurants and 3,000 dishes, including stable IDs and prompt-injection examples used by tests. It remains excluded from Git; check redistribution permissions before sharing it. Import validation flags prompt-injection descriptions as untrusted data.
+
+### 2.4 Run the API
 
 ```bash
 ./.venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
@@ -290,11 +332,13 @@ Open `http://localhost:3000`. Existing API contracts (field names, response shap
 
 ## 7. Tests
 
+Install `requirements-dev.txt` in the local virtual environment to include pytest and the bundled PostgreSQL helper used by the Windows development/staging scripts. The production `requirements.txt` intentionally omits those development-only packages.
+
 ```bash
 ./.venv/Scripts/python.exe -m pytest -q
 ```
 
-Current verification: **79 passed** (full backend suite, `twiggy_test`, `AI_PROVIDER=rules`, simulator disabled); `npm run typecheck` and `npm run build` also passed. Logto token tests use mocked JWKS and do not verify a live tenant connection.
+Test results should be recorded from the latest full run against the isolated database; this document does not carry a stale pass count. Logto token tests use mocked JWKS and do not verify a live tenant connection.
 
 | File | Covers |
 | --- | --- |
@@ -368,6 +412,8 @@ docker compose up -d backend
 ```
 
 `docker-compose.yml` runs PostgreSQL 16 and the backend (port 8000). Override `DATABASE_URL`, `AI_PROVIDER`, `GEMINI_API_KEY`/`GROQ_API_KEY`, `JWT_SECRET` via `.env` or compose environment.
+
+The existing Dockerfile startup command runs `alembic upgrade head` before Uvicorn. This dependency change leaves that Docker behavior unchanged. The documented Render native-Python deployment runs migrations as a controlled pre-deploy step; do not deploy the Docker path to production without separately reviewing its startup-migration behavior.
 
 Docker Compose requires `TWIGGY_DEV_DB_PASSWORD` for both the PostgreSQL container and the backend connection URL. It has no default value. In PowerShell, enter it at a hidden prompt and validate the Compose file without starting containers:
 

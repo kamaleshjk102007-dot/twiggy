@@ -57,7 +57,7 @@ npm run build
 Backend commands, from `twiggy-backend/`:
 
 ```bash
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
 python -m alembic upgrade head
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```

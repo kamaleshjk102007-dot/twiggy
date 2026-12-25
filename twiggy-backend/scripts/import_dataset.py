@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import ntpath
 import os
 import re
 import sys
@@ -23,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func
+from sqlalchemy import func, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -44,6 +45,11 @@ from app.utils.constants import (  # noqa: E402
 
 DATASET_URL = "https://d2ufls9ug2ki79.cloudfront.net/uploaded/1797832421911-twiggy_genie_v1.zip"
 DEFAULT_DIR = BASE_DIR / "data" / "twiggy_genie_v1"
+TEST_DATABASE_HOST = "127.0.0.1"
+TEST_DATABASE_PORT = 51556
+TEST_DATABASE_NAME = "twiggy_test"
+TEST_DATABASE_USER = "postgres"
+TEST_DATA_DIRECTORY_SUFFIX = Path("Twiggy") / "pgdata-test-51556"
 
 ID_PATTERN = re.compile(r"^[A-Z]\d{2,5}$")
 INJECTION_PATTERN = re.compile(
@@ -261,12 +267,92 @@ def _validate_staging_import_target() -> None:
             )
 
 
+def _test_database_url_matches(raw_url: str | None) -> bool:
+    try:
+        parsed = make_url(raw_url) if raw_url else None
+    except Exception:
+        return False
+    return bool(
+        parsed is not None
+        and parsed.drivername == "postgresql+psycopg"
+        and parsed.host == TEST_DATABASE_HOST
+        and parsed.port == TEST_DATABASE_PORT
+        and parsed.database == TEST_DATABASE_NAME
+        and parsed.username == TEST_DATABASE_USER
+        and parsed.password == ""
+        and not parsed.query
+    )
+
+
+def _validate_test_import_target() -> None:
+    """Fail closed unless both URLs and loaded settings target the test DB."""
+    raw_urls = {
+        "DATABASE_URL": os.environ.get("DATABASE_URL"),
+        "ALEMBIC_DATABASE_URL": os.environ.get("ALEMBIC_DATABASE_URL"),
+        "loaded DATABASE_URL": settings.database_url,
+    }
+    if not all(_test_database_url_matches(raw_url) for raw_url in raw_urls.values()):
+        raise SystemExit(
+            "Test-only import requires DATABASE_URL, ALEMBIC_DATABASE_URL, and loaded "
+            "settings to target 127.0.0.1:51556/twiggy_test."
+        )
+
+
+def _expected_test_data_directory() -> str:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        raise SystemExit("Test-only import requires LOCALAPPDATA to identify the isolated test cluster.")
+    return str(Path(local_app_data) / TEST_DATA_DIRECTORY_SUFFIX)
+
+
+def _normalize_windows_directory(value: str | Path) -> str:
+    return ntpath.normcase(ntpath.normpath(str(value).replace("/", "\\")))
+
+
+def _validate_test_database_identity(
+    row: tuple[str, str, str, int],
+    expected_data_directory: str | Path,
+) -> None:
+    database, data_directory, address, port = row
+    if (
+        database != TEST_DATABASE_NAME
+        or _normalize_windows_directory(data_directory)
+        != _normalize_windows_directory(expected_data_directory)
+        or address != TEST_DATABASE_HOST
+        or int(port) != TEST_DATABASE_PORT
+    ):
+        raise SystemExit(
+            "Test-only import rejected: connected PostgreSQL identity does not match "
+            "%LOCALAPPDATA%\\Twiggy\\pgdata-test-51556 at 127.0.0.1:51556/twiggy_test."
+        )
+
+
+def _verify_test_database_identity(db: Any) -> None:
+    """Verify the active import connection before any test catalog rows are written."""
+    expected_data_directory = _expected_test_data_directory()
+    try:
+        row = db.execute(
+            text(
+                "SELECT current_database(), current_setting('data_directory'), "
+                "host(inet_server_addr()), inet_server_port()"
+            )
+        ).one()
+    except Exception as exc:
+        raise SystemExit(
+            "Test-only import rejected: could not verify the isolated PostgreSQL identity."
+        ) from exc
+    _validate_test_database_identity(tuple(row), expected_data_directory)
+
+
 def import_dataset(
     source_dir: Path,
     *,
     dry_run: bool = False,
     insert_only: bool = False,
+    test_only: bool = False,
 ) -> ImportReport:
+    if test_only:
+        insert_only = True
     report = ImportReport()
     restaurants_raw = json.loads((source_dir / "restaurants.json").read_text(encoding="utf-8"))
     dishes_raw = json.loads((source_dir / "dishes.json").read_text(encoding="utf-8"))
@@ -305,6 +391,9 @@ def import_dataset(
         return report
 
     with SessionLocal() as db:
+        if test_only:
+            _validate_test_import_target()
+            _verify_test_database_identity(db)
         existing_r = {r for (r,) in db.query(Restaurant.id).all()}
         existing_d = {d for (d,) in db.query(Dish.id).all()}
 
@@ -400,7 +489,18 @@ def main() -> None:
             "use only the bundled dataset and never update conflicting rows."
         ),
     )
+    parser.add_argument(
+        "--test-only",
+        action="store_true",
+        help=(
+            "Require both database URLs and the live PostgreSQL identity to match "
+            "127.0.0.1:51556/twiggy_test; import only the bundled dataset without updates."
+        ),
+    )
     args = parser.parse_args()
+
+    if args.staging_only and args.test_only:
+        raise SystemExit("Choose either --staging-only or --test-only, not both.")
 
     if args.staging_only:
         if not args.no_migrate:
@@ -411,6 +511,15 @@ def main() -> None:
         if not (DEFAULT_DIR / "restaurants.json").is_file() or not (DEFAULT_DIR / "dishes.json").is_file():
             raise SystemExit("Staging-only import requires the bundled local dataset; network download is disabled.")
 
+    if args.test_only:
+        if not args.no_migrate:
+            raise SystemExit("Test-only import requires --no-migrate; apply test migrations separately first.")
+        _validate_test_import_target()
+        if args.source:
+            raise SystemExit("Test-only import accepts only the bundled local dataset; network download is disabled.")
+        if not (DEFAULT_DIR / "restaurants.json").is_file() or not (DEFAULT_DIR / "dishes.json").is_file():
+            raise SystemExit("Test-only import requires the bundled local dataset; network download is disabled.")
+
     if not args.no_migrate and not args.dry_run:
         from alembic import command
         from alembic.config import Config
@@ -419,7 +528,7 @@ def main() -> None:
         cfg.set_main_option("script_location", str(BASE_DIR / "migrations"))
         command.upgrade(cfg, "head")
 
-    if args.staging_only:
+    if args.staging_only or args.test_only:
         source_dir = DEFAULT_DIR
     elif args.source and args.source.startswith("http"):
         target = BASE_DIR / "data" / "twiggy_genie_v1.zip"
@@ -432,7 +541,12 @@ def main() -> None:
     else:
         source_dir = ensure_dataset(args.source)
 
-    report = import_dataset(source_dir, dry_run=args.dry_run, insert_only=args.staging_only)
+    report = import_dataset(
+        source_dir,
+        dry_run=args.dry_run,
+        insert_only=args.staging_only or args.test_only,
+        test_only=args.test_only,
+    )
     print_report(report)
     if report.rejected:
         print(f"Completed with {len(report.rejected)} rejected record(s).")

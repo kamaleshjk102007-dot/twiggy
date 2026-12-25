@@ -126,9 +126,19 @@ From `twiggy-backend`:
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-The tests use the isolated database `twiggy_test` on port 51555 and deterministic `rules` AI configuration. Keep test data separate from any development or production database.
+Backend tests use a dedicated PostgreSQL 16 cluster at `%LOCALAPPDATA%\Twiggy\pgdata-test-51556`, bound only to `127.0.0.1:51556`. This is separate from the shared development/staging `.pgdata` cluster. See the backend README's isolated test PostgreSQL section for first-time initialization and start commands.
 
-Current workspace verification: **79 backend tests passed**, and the frontend `npm run typecheck` and `npm run build` passed. Logto token tests use mocked JWKS; live Logto and ChatGPT authorization have not been verified.
+After the isolated database is migrated, seed the local catalog and run tests from `twiggy-backend`:
+
+```powershell
+$testUrl = 'postgresql+psycopg://postgres:@127.0.0.1:51556/twiggy_test'
+$env:DATABASE_URL = $testUrl
+$env:ALEMBIC_DATABASE_URL = $testUrl
+.\.venv\Scripts\python.exe scripts\import_dataset.py --test-only --no-migrate
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+The test-only importer fails closed unless both URLs and loaded settings target `127.0.0.1:51556/twiggy_test` and the live PostgreSQL data directory, address, and port match the isolated instance. It uses insert-only conflict handling, so repeated imports do not overwrite existing rows. The bundled dataset is local-only and remains excluded from Git. Logto token tests use mocked JWKS; live Logto and ChatGPT authorization have not been verified.
 
 ## Troubleshooting
 
