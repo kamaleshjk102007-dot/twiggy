@@ -1,0 +1,10 @@
+.venv/
+.pgdata/
+.env
+.env.*
+__pycache__/
+*.pyc
+.pytest_cache/
+eval_results/
+data/twiggy_genie_v1.zip
+tests/

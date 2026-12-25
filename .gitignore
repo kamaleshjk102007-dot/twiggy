@@ -1,0 +1,81 @@
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Private credentials and signing material
+secrets/
+**/secrets/
+credentials/
+**/credentials/
+credentials*.json
+service-account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Dependencies and virtual environments
+node_modules/
+**/node_modules/
+.venv/
+**/.venv/
+venv/
+
+# Generated frontend and build output
+.next/
+**/.next/
+out/
+dist/
+build/
+coverage/
+.turbo/
+.vercel/
+*.tsbuildinfo
+next-env.d.ts
+
+# Local databases and evaluation output
+.pgdata/
+**/.pgdata/
+eval_results/
+**/eval_results/
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs and temporary files
+*.log
+logs/
+**/logs/
+.dev-logs/
+tmp/
+temp/
+output/
+
+# Common personal PDF names
+**/*motivation-letter*.pdf
+**/*resume*.pdf
+**/*cv*.pdf
+
+# Local dataset: retain locally while redistribution permissions are reviewed
+twiggy-backend/data/twiggy_genie_v1/
+
+# Python generated files and test caches
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+**/.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

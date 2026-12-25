@@ -1,0 +1,50 @@
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+
+# Local credentials and signing material
+secrets/
+credentials/
+credentials*.json
+service-account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Local Python environments and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local databases and data that is not cleared for redistribution
+.pgdata/
+data/twiggy_genie_v1/
+data/*.zip
+eval_results/
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs, temporary files, and build output
+*.log
+logs/
+tmp/
+temp/
+output/
+build/
+dist/
+coverage/
+
+# IDE and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

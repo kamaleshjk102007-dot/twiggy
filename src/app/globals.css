@@ -1,0 +1,228 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    --font-display: "Fraunces", "Inter", ui-serif, Georgia, serif;
+
+    /* Light palette (warm editorial ivory) */
+    --background: 250 250 248;
+    --surface: 255 255 255;
+    --surface-elevated: 255 255 255;
+    --foreground: 23 23 23;
+    --foreground-secondary: 82 82 82;
+    --muted: 244 244 242;
+    --muted-hover: 235 235 232;
+    --muted-foreground: 115 115 115;
+    --border: 232 230 225;
+    --border-strong: 214 211 204;
+    --input: 226 224 219;
+    --ring: 255 107 53;
+
+    --primary: 255 107 53;
+    --primary-hover: 240 90 34;
+    --primary-foreground: 255 255 255;
+    --primary-soft: 255 241 235;
+    --primary-soft-hover: 255 228 215;
+    --primary-text: 194 65 12;
+
+    --success: 22 163 74;
+    --success-soft: 236 253 243;
+    --success-text: 21 128 61;
+
+    --danger: 220 38 38;
+    --danger-soft: 254 242 242;
+    --danger-text: 185 28 28;
+
+    --warning: 217 119 6;
+    --warning-soft: 255 251 235;
+    --warning-text: 180 83 9;
+
+    --brand: 23 23 23;
+    --brand-foreground: 255 255 255;
+    --showcase: 20 19 18;
+
+    --shadow-soft: 0 1px 3px rgba(23, 23, 23, 0.05), 0 1px 2px rgba(23, 23, 23, 0.03);
+    --shadow-card: 0 1px 2px rgba(23, 23, 23, 0.04), 0 6px 20px rgba(23, 23, 23, 0.045);
+    --shadow-lift: 0 12px 32px rgba(23, 23, 23, 0.11), 0 2px 6px rgba(23, 23, 23, 0.04);
+
+    --scrollbar-thumb: #d5d2ca;
+    --map-bg: #eceae5;
+    color-scheme: light;
+  }
+
+  .dark {
+    /* Dark palette (warm obsidian editorial) */
+    --background: 14 14 13;
+    --surface: 22 21 19;
+    --surface-elevated: 30 29 26;
+    --foreground: 245 243 239;
+    --foreground-secondary: 196 191 183;
+    --muted: 34 33 30;
+    --muted-hover: 44 42 38;
+    --muted-foreground: 158 152 143;
+    --border: 46 44 40;
+    --border-strong: 68 65 59;
+    --input: 52 50 45;
+    --ring: 255 122 71;
+
+    --primary: 255 107 53;
+    --primary-hover: 255 126 78;
+    --primary-foreground: 255 255 255;
+    --primary-soft: 56 30 20;
+    --primary-soft-hover: 74 38 24;
+    --primary-text: 255 162 128;
+
+    --success: 34 197 94;
+    --success-soft: 17 44 27;
+    --success-text: 134 239 172;
+
+    --danger: 239 68 68;
+    --danger-soft: 56 22 22;
+    --danger-text: 252 165 165;
+
+    --warning: 245 158 11;
+    --warning-soft: 56 38 14;
+    --warning-text: 252 211 77;
+
+    --brand: 245 243 239;
+    --brand-foreground: 18 17 16;
+    --showcase: 12 11 10;
+
+    --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.03);
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.03);
+    --shadow-lift: 0 16px 40px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+
+    --scrollbar-thumb: #3c3a35;
+    --map-bg: #181715;
+    color-scheme: dark;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  h1, h2, h3 {
+    font-family: var(--font-display);
+    letter-spacing: -0.02em;
+  }
+
+  body {
+    @apply bg-background text-foreground font-sans transition-colors duration-200;
+  }
+
+  ::selection {
+    background: rgb(var(--primary) / 0.22);
+    color: rgb(var(--foreground));
+  }
+
+  :focus-visible {
+    outline: 2px solid rgb(var(--ring));
+    outline-offset: 2px;
+  }
+
+  /* Keep browser autofill consistent with light and dark surface tokens */
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus,
+  input:-webkit-autofill:active {
+    -webkit-box-shadow: 0 0 0 1000px rgb(var(--surface)) inset;
+    -webkit-text-fill-color: rgb(var(--foreground));
+    caret-color: rgb(var(--foreground));
+    transition: background-color 9999s ease-out 0s;
+  }
+
+  .dark input:-webkit-autofill,
+  .dark input:-webkit-autofill:hover,
+  .dark input:-webkit-autofill:focus,
+  .dark input:-webkit-autofill:active {
+    -webkit-box-shadow: 0 0 0 1000px rgb(var(--surface)) inset;
+    -webkit-text-fill-color: rgb(var(--foreground));
+    caret-color: rgb(var(--foreground));
+    transition: background-color 9999s ease-out 0s;
+  }
+}
+
+@layer utilities {
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+  .scrollbar-thin::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  .scrollbar-thin::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 999px;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+  .text-balance {
+    text-wrap: balance;
+  }
+}
+
+/* Leaflet theme-aware overrides */
+.leaflet-container {
+  font-family: inherit;
+  background: var(--map-bg);
+}
+.leaflet-container a {
+  color: rgb(var(--muted-foreground));
+}
+.tb-map-marker {
+  background: transparent;
+  border: 0;
+}
+.leaflet-control-zoom a {
+  border-radius: 8px !important;
+  background: rgb(var(--surface)) !important;
+  color: rgb(var(--foreground)) !important;
+  border-color: rgb(var(--border)) !important;
+}
+.leaflet-control-zoom a:hover {
+  background: rgb(var(--muted)) !important;
+}
+.leaflet-control-attribution {
+  background: rgb(var(--surface) / 0.85) !important;
+  color: rgb(var(--muted-foreground)) !important;
+  backdrop-filter: blur(6px);
+}
+.leaflet-tooltip {
+  background: rgb(var(--surface-elevated));
+  border: 1px solid rgb(var(--border));
+  border-radius: 8px;
+  box-shadow: var(--shadow-lift);
+  font-size: 11px;
+  font-weight: 600;
+  color: rgb(var(--foreground));
+  padding: 4px 8px;
+}
+.leaflet-tooltip-top:before {
+  border-top-color: rgb(var(--border));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

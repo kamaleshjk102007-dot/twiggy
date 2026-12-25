@@ -1,0 +1,410 @@
+"""LLM providers for the Genie agent.
+
+Canonical message format used everywhere in the agent:
+  {"role": "system", "content": str}
+  {"role": "user", "content": str}
+  {"role": "assistant", "content": str, "tool_calls": [{"id", "name", "arguments"}]}
+  {"role": "tool", "tool_call_id": str, "name": str, "content": str}
+
+Providers:
+- GeminiProvider: Google Gemini REST API (GEMINI_API_KEY, AI_MODEL).
+- GroqProvider: Groq OpenAI-compatible REST API (GROQ_API_KEY, AI_MODEL).
+- RulesProvider: deterministic offline rules driver (AI_PROVIDER=rules).
+  Not a language model. Used for tests, evals and local demos without API keys.
+
+No API keys are hardcoded; keys come from the environment / .env only.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from app.core.config import settings
+from app.core.exceptions import AppError
+
+logger = logging.getLogger("twiggy.providers")
+
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class LLMResponse:
+    content: str = ""
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    model: str = ""
+    usage: dict[str, int] = field(default_factory=dict)
+
+
+def _header_seconds(resp: httpx.Response, header: str) -> float:
+    raw = resp.headers.get(header, "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return max(0.0, float(raw.rstrip("s")))
+    except ValueError:
+        return 0.0
+
+
+MAX_RETRY_SECONDS = 120.0
+
+
+def _retry_delay(resp: httpx.Response, attempt: int) -> float:
+    """Seconds to wait after HTTP 429/503. Uses provider headers when present,
+    otherwise exponential backoff. Capped to avoid unbounded waits."""
+    hint = max(
+        _header_seconds(resp, "x-ratelimit-reset-tokens"),
+        _header_seconds(resp, "retry-after"),
+        _header_seconds(resp, "x-ratelimit-reset-requests"),
+    )
+    # Exponential backoff: 2s, 4s, 8s, 16s, 32s (capped at 60s).
+    backoff = min(2.0 * (2 ** attempt), 60.0)
+    wait = max(hint, backoff)
+    return min(wait, 60.0)
+
+
+def _post_with_retry(
+    client: httpx.Client,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    params: dict[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
+) -> httpx.Response:
+    """POST with retries on temporary failures (429, 503). Permanent failures
+    (4xx except 429, and 5xx other than 503) are returned immediately without
+    retry. Total retry time is capped at MAX_RETRY_SECONDS."""
+    started = time.time()
+    resp = client.post(url, headers=headers, params=params, json=json_body)
+    attempt = 0
+    while resp.status_code in (429, 503) and (time.time() - started) < MAX_RETRY_SECONDS:
+        wait = _retry_delay(resp, attempt)
+        if time.time() - started + wait > MAX_RETRY_SECONDS:
+            break
+        logger.warning("AI provider returned HTTP %s; retrying in %.1fs", resp.status_code, wait)
+        time.sleep(wait)
+        resp = client.post(url, headers=headers, params=params, json=json_body)
+        attempt += 1
+    return resp
+
+
+def _args_dict(raw: Any) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    return {}
+
+
+class GeminiProvider:
+    name = "gemini"
+
+    def __init__(self, api_key: str | None = None, model: str | None = None) -> None:
+        self.api_key = api_key or settings.gemini_api_key
+        self.model = model or settings.ai_model or DEFAULT_GEMINI_MODEL
+        if not self.api_key:
+            raise AppError(
+                "The AI provider is not configured. Set GEMINI_API_KEY on the backend.",
+                503,
+                "AI_NOT_CONFIGURED",
+            )
+
+    def _convert(self, messages: list[dict]) -> tuple[list[str], list[dict]]:
+        system_parts: list[str] = []
+        contents: list[dict] = []
+        for m in messages:
+            role = m.get("role")
+            if role == "system":
+                if m.get("content"):
+                    system_parts.append(m["content"])
+            elif role == "user":
+                contents.append({"role": "user", "parts": [{"text": m.get("content", "")}]})
+            elif role == "assistant":
+                parts: list[dict] = []
+                if m.get("content"):
+                    parts.append({"text": m["content"]})
+                for tc in m.get("tool_calls") or []:
+                    parts.append(
+                        {
+                            "functionCall": {
+                                "name": tc.get("name", ""),
+                                "args": _args_dict(tc.get("arguments")),
+                            }
+                        }
+                    )
+                if not parts:
+                    parts.append({"text": ""})
+                contents.append({"role": "model", "parts": parts})
+            elif role == "tool":
+                content = m.get("content", "")
+                try:
+                    parsed = json.loads(content)
+                except (TypeError, ValueError):
+                    parsed = None
+                response_obj = parsed if isinstance(parsed, dict) else {"result": content}
+                contents.append(
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "functionResponse": {
+                                    "name": m.get("name") or "tool",
+                                    "response": response_obj,
+                                }
+                            }
+                        ],
+                    }
+                )
+        return system_parts, contents
+
+    def generate(self, messages: list[dict], tools: list | None = None, context: dict | None = None) -> LLMResponse:
+        from app.agent.tool_router import gemini_tool_declarations
+
+        system_parts, contents = self._convert(messages)
+        body: dict[str, Any] = {
+            "contents": contents,
+            "tools": [{"functionDeclarations": gemini_tool_declarations()}],
+            "generationConfig": {
+                "temperature": 0.2,
+                "maxOutputTokens": settings.ai_max_output_tokens,
+            },
+        }
+        if system_parts:
+            body["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        try:
+            with httpx.Client(timeout=settings.ai_timeout_seconds) as client:
+                resp = _post_with_retry(client, url, params={"key": self.api_key}, json_body=body)
+        except httpx.HTTPError as exc:
+            logger.warning("Gemini request failed: %s", type(exc).__name__)
+            raise AppError("The AI service is unavailable right now. Please try again.", 502, "AI_UNAVAILABLE") from exc
+        if resp.status_code != 200:
+            logger.warning("Gemini returned HTTP %s: %s", resp.status_code, resp.text[:200])
+            if resp.status_code == 429:
+                raise AppError(
+                    "The AI service is rate-limited right now. Please try again in a moment.",
+                    502,
+                    "AI_RATE_LIMITED",
+                )
+            raise AppError("The AI service returned an error. Please try again.", 502, "AI_PROVIDER_ERROR")
+        data = resp.json()
+        usage_meta = data.get("usageMetadata") or {}
+        usage = {
+            "promptTokens": int(usage_meta.get("promptTokenCount") or 0),
+            "completionTokens": int(usage_meta.get("candidatesTokenCount") or 0),
+            "totalTokens": int(usage_meta.get("totalTokenCount") or 0),
+        }
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return LLMResponse(content="", model=self.model, usage=usage)
+        parts = (((candidates[0] or {}).get("content") or {}).get("parts")) or []
+        texts: list[str] = []
+        calls: list[ToolCall] = []
+        for part in parts:
+            if part.get("text"):
+                texts.append(part["text"])
+            fc = part.get("functionCall")
+            if fc:
+                calls.append(
+                    ToolCall(
+                        id=str(fc.get("id") or f"call_{uuid.uuid4().hex[:10]}"),
+                        name=str(fc.get("name") or ""),
+                        arguments=_args_dict(fc.get("args")),
+                    )
+                )
+        return LLMResponse(content="".join(texts).strip(), tool_calls=calls, model=self.model, usage=usage)
+
+
+# Groq enforces tokens-per-minute. One Genie prompt can use most of the window, so
+# remember when the window reopens and wait before the next call.
+_GROQ_RESUME_AT = 0.0
+
+
+def _wait_for_groq_slot() -> None:
+    wait = _GROQ_RESUME_AT - time.time()
+    if wait > 0:
+        time.sleep(min(wait, 65.0))
+
+
+def _note_groq_usage(resp: httpx.Response) -> None:
+    global _GROQ_RESUME_AT
+    remaining = int(resp.headers.get("x-ratelimit-remaining-tokens") or 0)
+    reset = _header_seconds(resp, "x-ratelimit-reset-tokens")
+    if reset <= 0:
+        return
+    # Leave room for the next prompt (system prompt, tool schemas and new tool results).
+    if remaining < 6000:
+        _GROQ_RESUME_AT = time.time() + reset + 1.0
+
+
+class GroqProvider:
+    name = "groq"
+
+    def __init__(self, api_key: str | None = None, model: str | None = None) -> None:
+        self.api_key = api_key or settings.groq_api_key
+        self.model = model or settings.ai_model or DEFAULT_GROQ_MODEL
+        if not self.api_key:
+            raise AppError(
+                "The AI provider is not configured. Set GROQ_API_KEY on the backend.",
+                503,
+                "AI_NOT_CONFIGURED",
+            )
+
+    def _convert(self, messages: list[dict]) -> list[dict]:
+        # Groq's per-request limit is small (for example 8000 tokens per minute on
+        # gpt-oss-120b). Keep the newest tool results full and trim older or huge ones
+        # so the prompt still fits in one request.
+        tool_positions = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+        keep_full = set(tool_positions[-2:])
+        out: list[dict] = []
+        for idx, m in enumerate(messages):
+            role = m.get("role")
+            if role in ("system", "user"):
+                out.append({"role": role, "content": m.get("content", "")})
+            elif role == "assistant":
+                entry: dict[str, Any] = {"role": "assistant", "content": m.get("content") or None}
+                if m.get("tool_calls"):
+                    entry["tool_calls"] = [
+                        {
+                            "id": tc.get("id"),
+                            "type": "function",
+                            "function": {
+                                "name": tc.get("name", ""),
+                                "arguments": json.dumps(_args_dict(tc.get("arguments")), ensure_ascii=False),
+                            },
+                        }
+                        for tc in m["tool_calls"]
+                    ]
+                elif entry["content"] is None:
+                    entry["content"] = ""
+                out.append(entry)
+            elif role == "tool":
+                content = m.get("content", "") or ""
+                if idx in keep_full:
+                    if len(content) > 6000:
+                        content = content[:6000] + " …[result shortened]"
+                elif len(content) > 400:
+                    content = content[:400] + " …[older result shortened]"
+                out.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": m.get("tool_call_id"),
+                        "name": m.get("name"),
+                        "content": content,
+                    }
+                )
+        return out
+
+    def generate(self, messages: list[dict], tools: list | None = None, context: dict | None = None) -> LLMResponse:
+        from app.agent.tool_router import openai_tool_definitions
+
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": self._convert(messages),
+            "tools": openai_tool_definitions(),
+            "tool_choice": "auto",
+            "temperature": 0.2,
+            "max_tokens": settings.ai_max_output_tokens,
+        }
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        _wait_for_groq_slot()
+        try:
+            with httpx.Client(timeout=settings.ai_timeout_seconds) as client:
+                resp = _post_with_retry(
+                    client, url, headers={"Authorization": f"Bearer {self.api_key}"}, json_body=body
+                )
+        except httpx.HTTPError as exc:
+            logger.warning("Groq request failed: %s", type(exc).__name__)
+            raise AppError("The AI service is unavailable right now. Please try again.", 502, "AI_UNAVAILABLE") from exc
+        if resp.status_code != 200:
+            logger.warning("Groq returned HTTP %s: %s", resp.status_code, resp.text[:200])
+            if resp.status_code == 429:
+                raise AppError(
+                    "The AI service is rate-limited right now. Please try again in a moment.",
+                    502,
+                    "AI_RATE_LIMITED",
+                )
+            if resp.status_code == 413:
+                raise AppError(
+                    "The request was too large for the AI service. Please shorten it.",
+                    502,
+                    "AI_REQUEST_TOO_LARGE",
+                )
+            if 400 <= resp.status_code < 500:
+                raise AppError(
+                    "The AI service rejected the request. Please try again.",
+                    502,
+                    "AI_PROVIDER_ERROR",
+                )
+            raise AppError("The AI service returned an error. Please try again.", 502, "AI_PROVIDER_ERROR")
+        _note_groq_usage(resp)
+        data = resp.json()
+        raw_usage = data.get("usage") or {}
+        usage = {
+            "promptTokens": int(raw_usage.get("prompt_tokens") or 0),
+            "completionTokens": int(raw_usage.get("completion_tokens") or 0),
+            "totalTokens": int(raw_usage.get("total_tokens") or 0),
+        }
+        choices = data.get("choices") or []
+        if not choices:
+            return LLMResponse(content="", model=self.model, usage=usage)
+        message = (choices[0] or {}).get("message") or {}
+        calls: list[ToolCall] = []
+        for tc in message.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            calls.append(
+                ToolCall(
+                    id=str(tc.get("id") or f"call_{uuid.uuid4().hex[:10]}"),
+                    name=str(fn.get("name") or ""),
+                    arguments=_args_dict(fn.get("arguments")),
+                )
+            )
+        content = message.get("content") or ""
+        if isinstance(content, list):
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+        return LLMResponse(content=str(content).strip(), tool_calls=calls, model=self.model, usage=usage)
+
+
+class RulesProvider:
+    """Deterministic rules driver. Not a language model."""
+
+    name = "rules"
+    model = "rules-driver"
+
+    def generate(self, messages: list[dict], tools: list | None = None, context: dict | None = None) -> LLMResponse:
+        from app.agent import rules_driver
+
+        return rules_driver.decide(messages, context or {})
+
+
+def get_provider() -> Any:
+    name = (settings.ai_provider or "gemini").strip().lower()
+    if name == "rules":
+        return RulesProvider()
+    if name == "groq":
+        return GroqProvider()
+    if name == "gemini":
+        return GeminiProvider()
+    raise AppError(
+        f"Unsupported AI_PROVIDER '{name}'. Use gemini, groq or rules.",
+        503,
+        "AI_NOT_CONFIGURED",
+    )
