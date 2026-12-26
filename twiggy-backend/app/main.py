@@ -7,14 +7,31 @@ from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
 from app.api import account_connections, auth, cart, genie, orders, profile, restaurants
 from app.core.config import settings, validate_production_settings
 from app.core.exceptions import register_exception_handlers
+from app.database.connection import engine
+from app.database.runtime_tls import install_runtime_ca_snapshot
 from app.workers.order_simulator import run_order_simulator
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("twiggy.main")
+
+
+def _order_simulator_should_start() -> bool:
+    """Keep local simulation available while making production fail closed."""
+    if settings.is_production and settings.order_simulator_enabled:
+        raise RuntimeError("ORDER_SIMULATOR_ENABLED must be false in production")
+    return settings.order_simulator_enabled
+
+
+def _runtime_ca_snapshot_if_required():
+    if settings.is_production:
+        return install_runtime_ca_snapshot(engine)
+    return None
 
 
 @asynccontextmanager
@@ -23,16 +40,21 @@ async def lifespan(app: FastAPI):
 
     validate_production_settings()
     simulator_task: asyncio.Task | None = None
-    async with mcp.session_manager.run():
-        if settings.order_simulator_enabled:
-            simulator_task = asyncio.create_task(run_order_simulator())
-        try:
-            yield
-        finally:
-            if simulator_task is not None:
-                simulator_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await simulator_task
+    runtime_ca_snapshot = _runtime_ca_snapshot_if_required()
+    try:
+        async with mcp.session_manager.run():
+            if _order_simulator_should_start():
+                simulator_task = asyncio.create_task(run_order_simulator())
+            try:
+                yield
+            finally:
+                if simulator_task is not None:
+                    simulator_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await simulator_task
+    finally:
+        if runtime_ca_snapshot is not None:
+            runtime_ca_snapshot.close()
 
 
 app = FastAPI(
@@ -57,6 +79,18 @@ app.add_middleware(
 @app.get("/health", tags=["meta"])
 def health():
     return {"status": "ok", "service": settings.app_name, "version": settings.api_version}
+
+
+@app.get("/ready", tags=["meta"])
+def database_readiness():
+    """Readiness probe; liveness remains independent of database availability."""
+    try:
+        with engine.connect() as connection:
+            if connection.execute(text("SELECT 1")).scalar_one() != 1:
+                raise RuntimeError("Database readiness query returned an unexpected result")
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "unavailable"})
+    return {"status": "ready"}
 
 
 @app.get("/api/meta", tags=["meta"])

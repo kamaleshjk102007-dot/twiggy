@@ -54,7 +54,7 @@ npm run typecheck
 npm run build
 ```
 
-Backend commands, from `twiggy-backend/`:
+Local development backend commands, from `twiggy-backend/` (direct Alembic is not for production):
 
 ```bash
 python -m pip install -r requirements-dev.txt
@@ -134,13 +134,26 @@ Do not set `NEXT_PUBLIC_API_URL` when the intent is to use the Next.js proxy. Th
 | Runtime | Python |
 | Root directory | `twiggy-backend` |
 | Build command | `pip install -r requirements.txt` |
-| Pre-deploy command | `python -m alembic upgrade head` |
+| Pre-deploy command | None; do not configure automatic schema migrations |
 | Start command | `uvicorn app.main:app --host 0.0.0.0 --port $PORT` |
-| Health check | `/health` |
+| Liveness check | `/health` |
+| Readiness check | `/ready` |
 
 Use a managed PostgreSQL database such as Neon for `DATABASE_URL`. The connection must use the SQLAlchemy psycopg driver form expected by the project and TLS. If `ALEMBIC_DATABASE_URL` is provided, point it to the same database/schema that the application uses. A direct migration connection may be selected separately from a pooled runtime connection only when both target the intended same database.
 
-Run schema migrations as a controlled pre-deploy/release step, not on every application start. Render’s pre-deploy command availability depends on the service plan. If the plan does not provide it, use a separately controlled migration step before bringing up the new application version.
+FastAPI and the Docker image only start Uvicorn; neither applies migrations. Do not configure a Render pre-deploy migration command. The only approved production migration mechanism is `twiggy-backend/scripts/run_production_migrations.py`, and each migration execution requires explicit owner authorization. The script validates both database URLs, the expected Neon target, `sslmode=verify-full`, the pinned CA bundle, current migration state, and final schema. Never substitute a direct `alembic upgrade` command for this runner in production.
+
+The production runtime requires `DATABASE_URL`, `PGSSLROOTCERT`, `TWIGGY_PGSSLROOTCERT_SHA256`, and `ORDER_SIMULATOR_ENABLED=false` in addition to the other application settings. Runtime startup validates the CA file and whole-bundle SHA-256 pin, creates a private protected snapshot, and directs new SQLAlchemy connections to that snapshot with `sslmode=verify-full` unchanged. The snapshot is removed at application shutdown. Keep the CA file and pin in the deployment environment’s protected configuration; do not place their values in source control.
+
+When an owner has explicitly authorized a production migration, provision `DATABASE_URL`, `ALEMBIC_DATABASE_URL`, `PGSSLROOTCERT`, and `TWIGGY_PGSSLROOTCERT_SHA256` through the approved secret/configuration channel, then run the manual preflight:
+
+```powershell
+python scripts/run_production_migrations.py `
+  --expected-host ep-morning-bread-bilsl59e-pooler.c-5.ap-southeast-1.aws.neon.tech `
+  --expected-database neondb --expected-port 5432 --preflight-only
+```
+
+Only after reviewing a passing preflight and receiving explicit owner authorization for that execution, run the same command without `--preflight-only`. Do not place the migration command in the service start or pre-deploy command.
 
 ### Public URL alignment
 
@@ -161,7 +174,7 @@ The callback is handled by FastAPI in `app/api/account_connections.py`, not by a
 
 1. Create/select the intended Neon project, branch, database, and role before configuring Render.
 2. Set `DATABASE_URL` to the application database connection. Set `ALEMBIC_DATABASE_URL` only when an explicit migration connection is needed, and verify both target the intended database/schema.
-3. Run `python -m alembic upgrade head` as the controlled deployment migration step. Review migration files and target connection before running it; application startup should not be used as a substitute for that review.
+3. Production migrations require explicit owner authorization and must use `twiggy-backend/scripts/run_production_migrations.py` with its target arguments and strict preflight. Direct Alembic commands are for local development or isolated testing only.
 4. The restaurant dataset is not required for the FastAPI process to start, but an empty database will not have the sample restaurants and dishes. The local dataset is intentionally Git-ignored until redistribution rights are checked.
 5. Dataset import is a separate, deliberate data operation. The staging-only importer is hardcoded to a local `twiggy_staging` database and is not a Neon seed command. Do not use the general upsert importer against a hosted database without verifying its target and intended overwrite behavior.
 

@@ -1,6 +1,8 @@
 """Application configuration loaded from environment / .env file."""
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlparse
@@ -10,6 +12,9 @@ from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+PRODUCTION_DATABASE_HOST = "ep-morning-bread-bilsl59e-pooler.c-5.ap-southeast-1.aws.neon.tech"
+PRODUCTION_DATABASE_NAME = "neondb"
+PRODUCTION_DATABASE_PORT = 5432
 
 
 class Settings(BaseSettings):
@@ -137,6 +142,45 @@ def get_settings() -> Settings:
 settings = get_settings()
 
 
+def _production_database_configuration_errors(
+    database_url: str,
+    environment: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Check the production DB target and its libpq TLS trust configuration.
+
+    The migration runner owns the canonical URL and CA validation rules. Reuse
+    those validators so the runtime and the manual migration path fail closed
+    under the same conditions. Only constant, sanitized errors leave this
+    function; validator exceptions can contain local paths or other details.
+    """
+    from scripts.run_production_migrations import (
+        ExpectedTarget,
+        validate_libpq_environment,
+        validate_target_url,
+    )
+
+    errors: list[str] = []
+    target = ExpectedTarget(
+        PRODUCTION_DATABASE_HOST,
+        PRODUCTION_DATABASE_NAME,
+        PRODUCTION_DATABASE_PORT,
+    )
+    try:
+        validate_target_url(database_url, target)
+    except Exception:
+        errors.append(
+            "DATABASE_URL must use the approved Neon host, database, port, and sslmode=verify-full"
+        )
+
+    try:
+        trust = validate_libpq_environment(os.environ if environment is None else environment)
+        if trust.mode != "custom":
+            errors.append("PGSSLROOTCERT must point to a pinned production CA bundle")
+    except Exception:
+        errors.append("PGSSLROOTCERT and TWIGGY_PGSSLROOTCERT_SHA256 must validate a production CA bundle")
+    return errors
+
+
 def validate_production_settings() -> None:
     """Reject unsafe defaults and incomplete network allowlists in production."""
     if settings.mcp_auth_mode.lower() not in {"local", "logto"}:
@@ -144,6 +188,9 @@ def validate_production_settings() -> None:
     if not settings.is_production:
         return
     errors: list[str] = []
+    errors.extend(_production_database_configuration_errors(settings.database_url))
+    if settings.order_simulator_enabled:
+        errors.append("ORDER_SIMULATOR_ENABLED must be false in production")
     if settings.mcp_auth_mode.lower() != "logto":
         errors.append("MCP_AUTH_MODE must be 'logto' in production")
     if not settings.logto_issuer.startswith("https://"):

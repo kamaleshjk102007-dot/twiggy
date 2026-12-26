@@ -99,6 +99,8 @@ $testPgData = Join-Path $env:LOCALAPPDATA 'Twiggy\pgdata-test-51556'
 
 ### 2.3 Migrate and import test data
 
+The direct Alembic command below is restricted to the isolated local `twiggy_test` database. Never use it for production.
+
 ```powershell
 $testUrl = 'postgresql+psycopg://postgres:@127.0.0.1:51556/twiggy_test'
 $env:DATABASE_URL = $testUrl
@@ -119,6 +121,20 @@ The local dataset contains 120 restaurants and 3,000 dishes, including stable ID
 ```
 
 Health check: `curl http://127.0.0.1:8000/health`
+
+### Production migrations
+
+Production migrations must never run from FastAPI startup, the Dockerfile, or an automatic Render pre-deploy command. The only approved production migration mechanism is `scripts/run_production_migrations.py`. Each migration execution requires explicit owner authorization.
+
+The runner requires `DATABASE_URL`, `ALEMBIC_DATABASE_URL`, `PGSSLROOTCERT`, and `TWIGGY_PGSSLROOTCERT_SHA256`, and verifies the approved target and TLS configuration. After owner authorization, a non-mutating preflight can be run with:
+
+```powershell
+python scripts/run_production_migrations.py `
+    --expected-host ep-morning-bread-bilsl59e-pooler.c-5.ap-southeast-1.aws.neon.tech `
+    --expected-database neondb --expected-port 5432 --preflight-only
+```
+
+Only after reviewing a passing preflight and obtaining explicit owner authorization for that execution, run the same command without `--preflight-only`. Do not use `alembic upgrade head` directly against production.
 
 Create a normal account from the CLI (optional):
 
@@ -413,7 +429,7 @@ docker compose up -d backend
 
 `docker-compose.yml` runs PostgreSQL 16 and the backend (port 8000). Override `DATABASE_URL`, `AI_PROVIDER`, `GEMINI_API_KEY`/`GROQ_API_KEY`, `JWT_SECRET` via `.env` or compose environment.
 
-The existing Dockerfile startup command runs `alembic upgrade head` before Uvicorn. This dependency change leaves that Docker behavior unchanged. The documented Render native-Python deployment runs migrations as a controlled pre-deploy step; do not deploy the Docker path to production without separately reviewing its startup-migration behavior.
+The Dockerfile starts Uvicorn directly and never runs migrations. The Docker Compose Alembic command shown above is a local-development operation only. Production migrations use the manual runner and require explicit owner authorization; there is no automatic production pre-deploy migration command.
 
 Docker Compose requires `TWIGGY_DEV_DB_PASSWORD` for both the PostgreSQL container and the backend connection URL. It has no default value. In PowerShell, enter it at a hidden prompt and validate the Compose file without starting containers:
 

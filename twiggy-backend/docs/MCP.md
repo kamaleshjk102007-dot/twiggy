@@ -32,7 +32,7 @@ Tools validate argument types, lengths, enum values, and numeric bounds before i
 
 ## Run locally
 
-Start PostgreSQL and apply migrations, then start the API from `twiggy-backend`:
+Start PostgreSQL and apply migrations, then start the API from `twiggy-backend`. The direct Alembic command below is for local development only; never use it for production. Production migrations require explicit owner authorization and must use `scripts/run_production_migrations.py`.
 
 ```powershell
 .\.venv\Scripts\python.exe -m alembic upgrade head
