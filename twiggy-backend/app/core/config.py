@@ -15,6 +15,8 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 PRODUCTION_DATABASE_HOST = "ep-morning-bread-bilsl59e-pooler.c-5.ap-southeast-1.aws.neon.tech"
 PRODUCTION_DATABASE_NAME = "neondb"
 PRODUCTION_DATABASE_PORT = 5432
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 
 
 class Settings(BaseSettings):
@@ -44,7 +46,11 @@ class Settings(BaseSettings):
     refresh_token_expire_days: int = 30
 
     ai_provider: str = "gemini"
+    # Deprecated compatibility setting. Providers intentionally ignore AI_MODEL;
+    # use the independent provider-specific model variables below.
     ai_model: str = ""
+    gemini_model: str = DEFAULT_GEMINI_MODEL
+    groq_model: str = DEFAULT_GROQ_MODEL
     gemini_api_key: str = ""
     groq_api_key: str = ""
     ai_max_tool_rounds: int = Field(default=12)

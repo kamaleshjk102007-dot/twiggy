@@ -148,8 +148,8 @@ Create a normal account from the CLI (optional):
 
 | Value | What it is | When to use |
 | --- | --- | --- |
-| `gemini` | Google Gemini REST API (`GEMINI_API_KEY`, `AI_MODEL`, default `gemini-2.5-flash`) | Production / real LLM |
-| `groq` | Groq OpenAI-compatible REST API (`GROQ_API_KEY`, `AI_MODEL`, default `openai/gpt-oss-120b`) | Production / real LLM |
+| `gemini` | Google Gemini REST API (`GEMINI_API_KEY`, `GEMINI_MODEL`; default `gemini-3.5-flash-lite`) | Production / real LLM |
+| `groq` | Groq OpenAI-compatible REST API (`GROQ_API_KEY`, `GROQ_MODEL`; default `openai/gpt-oss-120b`) | Production / real LLM |
 | `rules` | **Deterministic rules driver, not a language model** | Tests, evals, local demo without API keys |
 
 The local `.env` in this workspace is set to `AI_PROVIDER=groq` with `GROQ_API_KEY` present (model `openai/gpt-oss-120b`). `rules` is still available as a deterministic offline driver (same tool router, safety services and confirmation flow) and **must not be used as the production AI**. Real Groq calls were verified in this environment (intents 4 and 8 pass; see eval_results). Real Gemini calls were not run (no Gemini key).
@@ -165,7 +165,7 @@ See `.env.example` for the full commented list.
 | `DATABASE_URL` | PostgreSQL URL (`postgresql+psycopg://...`; Supabase connection string works) |
 | `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` | Reserved for Supabase features; SQL access uses `DATABASE_URL` |
 | `JWT_SECRET`, `JWT_ALGORITHM`, `ACCESS_TOKEN_EXPIRE_MINUTES`, `REFRESH_TOKEN_EXPIRE_DAYS` | Token settings |
-| `AI_PROVIDER`, `AI_MODEL`, `GEMINI_API_KEY`, `GROQ_API_KEY` | AI provider (`gemini` / `groq` / `rules`) |
+| `AI_PROVIDER`, `GEMINI_MODEL`, `GROQ_MODEL`, `GEMINI_API_KEY`, `GROQ_API_KEY` | AI provider (`gemini` / `groq` / `rules`) and independent model identifiers for Gemini and Groq |
 | `AI_MAX_TOOL_ROUNDS` (optional, default 12) | Max agent tool rounds per turn |
 | `FRONTEND_URL`, `CORS_ORIGINS` | Allowed CORS origins (default is `FRONTEND_URL`; extra origins are comma-separated) |
 | `PUBLIC_BASE_URL` | Base URL used in generated media links; production startup requires HTTPS |
@@ -180,6 +180,8 @@ See `.env.example` for the full commented list.
 | `AUTH_RATE_LIMIT_PER_MINUTE` | Per-IP limit for login/signup/refresh/forgot/eval |
 | `MCP_AUTH_RATE_LIMIT_PER_MINUTE`, `MCP_READ_RATE_LIMIT_PER_MINUTE`, `MCP_WRITE_RATE_LIMIT_PER_MINUTE`, `MCP_ORDER_RATE_LIMIT_PER_MINUTE` | MCP authentication and per-user tool limits |
 | `APP_ENV` | `development` / `production` (`production` disables dev helpers and extra CORS origins) |
+
+`GEMINI_MODEL` and `GROQ_MODEL` are validated independently. `AI_MODEL` remains accepted by settings for transition compatibility, but providers ignore it and emit a one-time warning without logging its configured value. Set the provider-specific variable for the selected provider; `AI_MODEL` cannot override either provider.
 
 ---
 

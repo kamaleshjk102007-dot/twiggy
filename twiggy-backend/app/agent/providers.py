@@ -7,8 +7,8 @@ Canonical message format used everywhere in the agent:
   {"role": "tool", "tool_call_id": str, "name": str, "content": str}
 
 Providers:
-- GeminiProvider: Google Gemini REST API (GEMINI_API_KEY, AI_MODEL).
-- GroqProvider: Groq OpenAI-compatible REST API (GROQ_API_KEY, AI_MODEL).
+- GeminiProvider: Google Gemini REST API (GEMINI_API_KEY, GEMINI_MODEL).
+- GroqProvider: Groq OpenAI-compatible REST API (GROQ_API_KEY, GROQ_MODEL).
 - RulesProvider: deterministic offline rules driver (AI_PROVIDER=rules).
   Not a language model. Used for tests, evals and local demos without API keys.
 
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -25,13 +26,38 @@ from typing import Any
 
 import httpx
 
-from app.core.config import settings
+from app.core.config import DEFAULT_GEMINI_MODEL, DEFAULT_GROQ_MODEL, settings
 from app.core.exceptions import AppError
 
 logger = logging.getLogger("twiggy.providers")
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
-DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+_GEMINI_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z", re.ASCII)
+_GROQ_MODEL_RE = re.compile(
+    # Groq IDs include simple names, owner/model names, and fine-tuned IDs
+    # such as ``ft:base-model:org_id/adapter-name``.
+    r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?:/[A-Za-z0-9][A-Za-z0-9._:-]{0,255})?\Z",
+    re.ASCII,
+)
+_legacy_model_warning_emitted = False
+
+
+def _warn_legacy_ai_model() -> None:
+    """Explain the deprecated, ignored AI_MODEL setting without logging its value."""
+    global _legacy_model_warning_emitted
+    if settings.ai_model and not _legacy_model_warning_emitted:
+        logger.warning("AI_MODEL is deprecated and ignored; use GEMINI_MODEL or GROQ_MODEL.")
+        _legacy_model_warning_emitted = True
+
+
+def _validated_model(model: str | None, configured: str, pattern: re.Pattern[str]) -> str:
+    candidate = configured if model is None else model
+    if not isinstance(candidate, str) or not pattern.fullmatch(candidate):
+        raise AppError(
+            "The configured AI model identifier is invalid.",
+            503,
+            "AI_MODEL_INVALID",
+        )
+    return candidate
 
 
 @dataclass
@@ -119,7 +145,8 @@ class GeminiProvider:
 
     def __init__(self, api_key: str | None = None, model: str | None = None) -> None:
         self.api_key = api_key or settings.gemini_api_key
-        self.model = model or settings.ai_model or DEFAULT_GEMINI_MODEL
+        _warn_legacy_ai_model()
+        self.model = _validated_model(model, settings.gemini_model, _GEMINI_MODEL_RE)
         if not self.api_key:
             raise AppError(
                 "The AI provider is not configured. Set GEMINI_API_KEY on the backend.",
@@ -190,14 +217,26 @@ class GeminiProvider:
         if system_parts:
             body["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        transport_failed = False
         try:
             with httpx.Client(timeout=settings.ai_timeout_seconds) as client:
-                resp = _post_with_retry(client, url, params={"key": self.api_key}, json_body=body)
+                resp = _post_with_retry(
+                    client,
+                    url,
+                    headers={"x-goog-api-key": self.api_key},
+                    json_body=body,
+                )
         except httpx.HTTPError as exc:
             logger.warning("Gemini request failed: %s", type(exc).__name__)
-            raise AppError("The AI service is unavailable right now. Please try again.", 502, "AI_UNAVAILABLE") from exc
+            transport_failed = True
+        if transport_failed:
+            raise AppError(
+                "The AI service is unavailable right now. Please try again.",
+                502,
+                "AI_UNAVAILABLE",
+            ) from None
         if resp.status_code != 200:
-            logger.warning("Gemini returned HTTP %s: %s", resp.status_code, resp.text[:200])
+            logger.warning("Gemini returned HTTP %s", resp.status_code)
             if resp.status_code == 429:
                 raise AppError(
                     "The AI service is rate-limited right now. Please try again in a moment.",
@@ -260,7 +299,8 @@ class GroqProvider:
 
     def __init__(self, api_key: str | None = None, model: str | None = None) -> None:
         self.api_key = api_key or settings.groq_api_key
-        self.model = model or settings.ai_model or DEFAULT_GROQ_MODEL
+        _warn_legacy_ai_model()
+        self.model = _validated_model(model, settings.groq_model, _GROQ_MODEL_RE)
         if not self.api_key:
             raise AppError(
                 "The AI provider is not configured. Set GROQ_API_KEY on the backend.",
@@ -326,6 +366,7 @@ class GroqProvider:
         }
         url = "https://api.groq.com/openai/v1/chat/completions"
         _wait_for_groq_slot()
+        transport_failed = False
         try:
             with httpx.Client(timeout=settings.ai_timeout_seconds) as client:
                 resp = _post_with_retry(
@@ -333,9 +374,15 @@ class GroqProvider:
                 )
         except httpx.HTTPError as exc:
             logger.warning("Groq request failed: %s", type(exc).__name__)
-            raise AppError("The AI service is unavailable right now. Please try again.", 502, "AI_UNAVAILABLE") from exc
+            transport_failed = True
+        if transport_failed:
+            raise AppError(
+                "The AI service is unavailable right now. Please try again.",
+                502,
+                "AI_UNAVAILABLE",
+            ) from None
         if resp.status_code != 200:
-            logger.warning("Groq returned HTTP %s: %s", resp.status_code, resp.text[:200])
+            logger.warning("Groq returned HTTP %s", resp.status_code)
             if resp.status_code == 429:
                 raise AppError(
                     "The AI service is rate-limited right now. Please try again in a moment.",
