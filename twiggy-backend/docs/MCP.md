@@ -13,7 +13,7 @@ Twiggy exposes its restaurant, cart, and order services as a Model Context Proto
 - Request controls: DNS rebinding protection, configured host/origin allowlists, per-IP authentication throttling, and per-user/IP tool throttles.
 - Order safety: previews are short-lived, single-use, and bound to a cart and delivery address. Approval is stored server-side and must match the preview, address, cart, and exact total before `place_order` can create an order.
 
-The server exposes ten tools. `update_cart_item` lets a customer change or remove an item already shown by `view_cart`. `approve_order` makes user approval durable and independently verifiable before order placement.
+The mission's nine ordering and discovery tools are available, along with the existing `update_cart_item` tool (10 tools total). `update_cart_item` lets a customer change or remove an item already shown by `view_cart`. `approve_order` records a separate, expiring approval bound to the authenticated user and exact order preview before order placement.
 
 | Tool | Effect | Important inputs | Successful output |
 | --- | --- | --- | --- |
@@ -28,7 +28,7 @@ The server exposes ten tools. `update_cart_item` lets a customer change or remov
 | `track_order` | Read tracking for the user's order | Optional orderId | Owned order summary, status/tracking, simulated-location note |
 | `cancel_order` | Cancel an eligible order belonging to the user | Optional orderId | Updated order summary and cancellation message |
 
-Tools validate argument types, lengths, enum values, and numeric bounds before invoking application services. Errors carry a stable code and message in MCP tool error content with `isError: true`; the transport returns JSON-RPC errors for malformed protocol requests. An LLM message alone cannot authorize order placement: a clear user approval is first converted to an `OrderApproval` row, then the order transaction locks and consumes that record. An order above `APPROVAL_THRESHOLD` additionally requires the same exact total in `extraApprovedTotal`.
+Tools validate argument types, lengths, enum values, and numeric bounds before invoking application services. Errors carry a stable code and message in MCP tool error content with `isError: true`; the transport returns JSON-RPC errors for malformed protocol requests. The client workflow must show the restaurant, items, delivery address, and exact total and obtain the customer's explicit confirmation before calling `approve_order`; `approve_order` and `place_order` are marked destructive in MCP tool annotations. The server records a separate approval row bound to the user and exact preview, then the order transaction locks and consumes that record. An order above `APPROVAL_THRESHOLD` additionally requires the same exact total in `extraApprovedTotal`. MCP annotations are hints to clients, so the external client's confirmation behavior must be verified before live ordering is enabled.
 
 ## Run locally
 
@@ -61,7 +61,7 @@ For a direct transport check, use an MCP-capable client or Inspector. A plain br
 
 `MCP_AUTH_MODE=logto` enables Logto JWT validation for MCP only. Local REST authentication and Genie continue using Twiggy's existing local JWT implementation. Production startup rejects local MCP mode, so a Twiggy HS256 token cannot be used as an MCP token in production.
 
-The resource server validates the Logto JWT signature using cached Logto JWKS keys and requires RS256, the configured issuer, the exact MCP API resource as audience, `sub`, `iat`, and an unexpired `exp`. PyJWT also checks `nbf` when present. A token must contain at least one API scope. ID tokens and Twiggy local JWTs do not pass this validation. `/mcp` returns a Bearer challenge pointing clients to RFC 9728 Protected Resource Metadata at `/.well-known/oauth-protected-resource/mcp` (with an origin-level metadata fallback).
+The resource server validates the Logto JWT signature using cached Logto JWKS keys and an explicit RS256/ES384 allowlist. It also checks the matching JWKS key profile, configured issuer, exact MCP API resource as audience, `sub`, `iat`, and an unexpired `exp`; PyJWT checks `nbf` when present. A token must contain at least one API scope. ID tokens and Twiggy local JWTs do not pass this validation. Account-linking ID tokens use a separate ES384 validator and the confidential account-linking client audience. `/mcp` returns a Bearer challenge pointing clients to RFC 9728 Protected Resource Metadata at `/.well-known/oauth-protected-resource/mcp` (with an origin-level metadata fallback).
 
 The ten tools declare and enforce these scopes:
 
@@ -76,36 +76,40 @@ The ten tools declare and enforce these scopes:
 | `orders:track` | `track_order` |
 | `orders:cancel` | `cancel_order` |
 
-Configure the Logto API resource identifier/audience as exactly `https://api.twiggy.app/mcp`, and configure the eight API permissions above. Set these MCP environment values in the backend deployment:
+Configure the Logto API resource identifier/audience as exactly `https://twiggy-backend-n1g5.onrender.com/mcp`, and configure the eight API permissions above. Set these MCP environment values in the backend deployment:
 
 ```dotenv
 MCP_AUTH_MODE=logto
 LOGTO_ISSUER=https://c9neye.logto.app/oidc
 LOGTO_JWKS_URI=https://c9neye.logto.app/oidc/jwks
-MCP_OAUTH_RESOURCE=https://api.twiggy.app/mcp
+MCP_OAUTH_RESOURCE=https://twiggy-backend-n1g5.onrender.com/mcp
 LOGTO_JWKS_CACHE_SECONDS=300
 LOGTO_JWKS_TIMEOUT_SECONDS=5
 ```
 
-Also set the existing production values: `APP_ENV=production`, a strong `JWT_SECRET` for REST and Genie, production `DATABASE_URL`, `PUBLIC_BASE_URL=https://api.twiggy.app`, the exact MCP host in `MCP_ALLOWED_HOSTS`, and HTTPS web origins in `MCP_ALLOWED_ORIGINS` and `CORS_ORIGINS`. The OAuth resource host must match `PUBLIC_BASE_URL`. No Logto client secret belongs in FastAPI because ChatGPT's Dynamic App/CIMD client uses PKCE and the backend is not an OAuth client.
+Also set the existing production values: `APP_ENV=production`, a strong `JWT_SECRET` for REST and Genie, production `DATABASE_URL`, `PUBLIC_BASE_URL=https://twiggy-backend-n1g5.onrender.com`, the exact MCP host in `MCP_ALLOWED_HOSTS`, and HTTPS web origins in `MCP_ALLOWED_ORIGINS` and `CORS_ORIGINS`. The OAuth resource host must match `PUBLIC_BASE_URL`. The separate confidential account-linking app's `LOGTO_CLIENT_SECRET` is held by FastAPI and must remain secret. ChatGPT's Dynamic App/CIMD client uses PKCE without a shared client secret; its access and refresh tokens are handled by Logto and the MCP client, not retained by Twiggy.
 
-### Link a Logto user to a Twiggy account
+### Connect a customer's Twiggy account
 
-External identity linking is deliberately explicit. Twiggy matches exact `(issuer, sub)` and never associates accounts by email. Before enabling a ChatGPT connection for a customer, an operator must verify the existing Twiggy user and the exact Logto `sub` through trusted channels, then run this from `twiggy-backend` against the intended `DATABASE_URL`:
+Customers link their own accounts from **Twiggy > Profile → Account Connections → Connect ChatGPT** while signed in. The backend starts a separate Authorization Code + PKCE S256 flow with the dedicated confidential Logto Web application, verifies state, nonce, signature, issuer, audience and expiry, then requires a second authenticated completion request from the same Twiggy user. The resulting mapping uses the exact `(issuer, sub)` from the verified ID token; email is never used for matching. Disconnect requires the Twiggy password.
 
-```powershell
-.\.venv\Scripts\python.exe scripts/link_logto_identity.py --user-id <twiggy-user-uuid> --subject <exact-logto-sub>
-```
+The operator script `scripts/link_logto_identity.py` remains a recovery mechanism for an independently verified identity. It must be run only by an authorized operator against the intended database, refuses disabled/evaluation users and duplicate links, and must never be given an email as the subject. Do not use the recovery script as the normal customer connection flow.
 
-The command asks for the literal confirmation `LINK`. It refuses disabled/evaluation users and duplicate links. Each Logto subject can map to only one Twiggy user, and each Twiggy user can have one identity for this issuer. Do not use an email address as `--subject`.
+Logto is responsible for Authorization Code + PKCE, client authorization, and refresh-token issuance/rotation. ChatGPT obtains and refreshes its own token from Logto; Twiggy accepts only the resulting access token and never receives or retains the refresh token. The Logto tenant must have the API resource identifier `https://twiggy-backend-n1g5.onrender.com/mcp`, the eight scopes listed above, Authorization Code with PKCE S256, and Dynamic App/CIMD enabled for the client. Confirm the tenant's refresh-token policy is compatible with the client and that refreshed access tokens keep the MCP resource audience and granted API permissions. The API resource, permissions, Dynamic App, and callback have been configured in Logto. Actual authorization-code exchange, token issuance, refreshed-token audience, and granted scopes have not yet been verified.
 
-Logto is responsible for Authorization Code + PKCE, client authorization, and refresh-token issuance/rotation. Dynamic Apps support the authorization-code and refresh-token grants. ChatGPT obtains and refreshes its own token from Logto; Twiggy accepts only the resulting short-lived access token and never receives or retains the refresh token. Confirm the ChatGPT authorization request includes Logto's `offline_access` scope, or that the tenant has deliberately enabled **Always issue refresh token** for this integration. Logto rotates refresh tokens by default, so the client must retain the latest token. Confirm refreshed access tokens keep the MCP resource audience and granted API permissions.
+### Connect an external MCP client
+
+The canonical resource and expected public endpoint are `https://twiggy-backend-n1g5.onrender.com/mcp`; the matching protected-resource metadata URL is `https://twiggy-backend-n1g5.onrender.com/.well-known/oauth-protected-resource/mcp`. Production startup requires the public API host, `PUBLIC_BASE_URL`, `MCP_OAUTH_RESOURCE`, and `MCP_ALLOWED_HOSTS` to agree. The Render service URL is the configured public MCP endpoint: `https://twiggy-backend-n1g5.onrender.com/mcp`. Its public health endpoint, protected-resource metadata, and unauthenticated Bearer challenge have been verified. Authenticated OAuth and MCP client operations remain unverified.
+
+In an MCP client that supports OAuth and Dynamic App/CIMD, add the public HTTPS MCP endpoint, follow the protected-resource metadata challenge to the Logto authorization server, and grant only the scopes required for the requested tools. The customer must first link the same Logto identity to their own Twiggy account using the profile flow above. MCP clients must not send a Twiggy local HS256 token in production. Localhost and the development evaluation-token endpoint are for local testing only.
+
+The Render service's public HTTPS reachability and protected-resource metadata have been verified. The Render custom domain is not being used. The Logto resource, permissions, Dynamic App, and callback have been configured; live OAuth token issuance and an authenticated ChatGPT connection remain unverified. Do not describe the integration as connected until a real client has completed discovery, OAuth, `tools/list`, and an authenticated non-mutating tool call against isolated staging.
 
 ### Verification and deployment status
 
 Automated tests mock JWKS and signed tokens. They cover invalid signatures, issuer/audience, expiry/not-before, ID-token rejection, allowed algorithms, scope enforcement, explicit identity mapping, disabled/unmapped users, local-token rejection in Logto mode, and per-user data isolation. These tests verify Twiggy's resource-server behavior; they do not verify a live Logto authorization/token exchange or a ChatGPT connection.
 
-The implementation is not publicly deployed. Before making it available to ChatGPT, an operator still needs to verify the Logto tenant's actual API resource and permissions, enable/configure Dynamic Apps, establish verified identity links, set the production variables above, and run the real ChatGPT OAuth flow against a private staging deployment. Use an isolated account and the existing preview → explicit approval → placement flow. Do not expose the local server or production endpoint until that verification is complete.
+These pending MCP hardening changes have not yet been deployed to Render. Before enabling live ordering, an operator still needs to verify actual Logto token issuance, audience and scopes, complete customer identity linking, and test the authenticated MCP workflow against isolated staging. Use an isolated account and the existing preview -> explicit approval -> placement flow. The production endpoint is publicly reachable, but do not enable live ordering until that verification is complete.
 
 ## Security boundaries
 
@@ -146,5 +150,5 @@ The test-only importer fails closed unless both URLs and loaded settings target 
 - **401 `UNAUTHORIZED` / `TOKEN_INVALID`:** sign in again for a fresh Twiggy access token. Logout invalidates old access tokens as well as the refresh token.
 - **Host or origin rejected:** configure the exact incoming Host header in `MCP_ALLOWED_HOSTS` and, when the request has an Origin header, its exact HTTPS origin in `MCP_ALLOWED_ORIGINS`.
 - **`tools/call` fails with an MCP error:** read `isError` and its stable Twiggy error code. For an order, obtain a new preview after cart/address changes, approve its exact total, and use that preview's confirmationId.
-- **Migration missing:** apply Alembic migrations through `e12f4a8c9d71` to the intended database; this adds the external issuer+subject identity table.
-- **ChatGPT cannot connect from a local machine:** direct localhost is not supported. The Logto resource-server code is in place, but ChatGPT still needs a private staging endpoint, the configured Dynamic App/API resource, and explicit account identity links before the OAuth flow can be verified.
+- **Migration missing:** migrations are not run at FastAPI startup. In production, use only `scripts/run_production_migrations.py` after explicit owner authorization; do not run direct Alembic commands against production.
+- **ChatGPT cannot connect from a local machine:** direct localhost is not supported. The Logto resource-server code is present, but an isolated staging deployment with a publicly reachable HTTPS endpoint, verified tenant configuration, and a customer identity link are required before the external flow can be tested.

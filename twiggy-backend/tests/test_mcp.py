@@ -43,6 +43,81 @@ def test_mcp_requires_bearer_auth(client):
     assert 'error="invalid_token"' in r.headers["www-authenticate"]
 
 
+def test_mcp_auth_routing_uses_json_rpc_body_not_untrusted_method_header(client, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "mcp_auth_mode", "logto")
+    response = mcp_rpc(
+        client,
+        "tools/list",
+        {},
+        token=None,
+        protocol_version=LATEST_PROTOCOL_VERSION,
+        extra_headers={"Mcp-Method": "tools/call", "Mcp-Name": "search_restaurants"},
+    )
+
+    assert response.status_code == 401
+    assert "resource_metadata=\"" in response.headers["www-authenticate"]
+
+
+def test_mcp_internal_tool_failure_does_not_log_or_return_exception_details(monkeypatch, caplog):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from app.mcp import server
+    from app.mcp.auth import reset_mcp_identity, set_mcp_identity
+
+    sensitive_marker = "private-driver-detail-should-not-escape"
+
+    @contextmanager
+    def fake_session_scope():
+        yield SimpleNamespace(rollback=lambda: None)
+
+    def fail_with_sensitive_details(*_args, **_kwargs):
+        raise RuntimeError(sensitive_marker)
+
+    monkeypatch.setattr(server, "session_scope", fake_session_scope)
+    monkeypatch.setattr(
+        server.auth_service,
+        "load_user",
+        lambda _db, user_id: SimpleNamespace(id=user_id, is_active=True),
+    )
+    monkeypatch.setattr(server, "execute_tool", fail_with_sensitive_details)
+    monkeypatch.setattr(server.settings, "mcp_auth_mode", "local")
+    monkeypatch.setattr(server.settings, "mcp_write_rate_limit_per_minute", 0)
+
+    context_tokens = set_mcp_identity("test-user", frozenset())
+    try:
+        with caplog.at_level("ERROR", logger="twiggy.mcp"):
+            with pytest.raises(ToolError) as error:
+                server._run("add_to_cart", {})
+    finally:
+        reset_mcp_identity(context_tokens)
+
+    assert "TOOL_ERROR" in str(error.value)
+    assert sensitive_marker not in str(error.value)
+    assert sensitive_marker not in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_mcp_registry_keeps_all_tools_and_marks_order_approval_as_destructive():
+    import asyncio
+
+    from app.mcp.server import mcp
+
+    tools = asyncio.run(mcp.list_tools())
+    by_name = {tool.name: tool for tool in tools}
+
+    assert sorted(by_name) == EXPECTED_TOOLS
+    assert by_name["search_restaurants"].annotations.read_only_hint is True
+    assert by_name["get_menu"].annotations.read_only_hint is True
+    assert by_name["approve_order"].annotations.destructive_hint is True
+    assert by_name["place_order"].annotations.destructive_hint is True
+    assert by_name["cancel_order"].annotations.destructive_hint is True
+
+
 def test_mcp_lists_existing_tools_and_separate_approval_tool(client):
     user = signup(client, diet="non-vegetarian")
     r = mcp_rpc(
@@ -72,6 +147,7 @@ def test_mcp_lists_existing_tools_and_separate_approval_tool(client):
     assert listed["search_restaurants"]["annotations"]["readOnlyHint"] is True
     assert listed["preview_order"]["annotations"]["readOnlyHint"] is False
     assert listed["preview_order"]["annotations"]["destructiveHint"] is False
+    assert listed["approve_order"]["annotations"]["destructiveHint"] is True
     assert listed["place_order"]["annotations"]["destructiveHint"] is True
     assert listed["cancel_order"]["annotations"]["destructiveHint"] is True
     expected_scopes = {

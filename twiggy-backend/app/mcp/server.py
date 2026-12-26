@@ -176,8 +176,11 @@ def _run(name: str, arguments: dict) -> dict[str, Any] | CallToolResult:
             raise ToolError(f"{exc.code}: {exc.message}") from exc
         except Exception:  # noqa: BLE001
             db.rollback()
-            logger.exception("MCP tool %s failed", name)
-            raise ToolError("TOOL_ERROR: The action could not be completed.")
+            # Database and provider exceptions can include submitted values or
+            # connection diagnostics. Keep both the log and client response
+            # free of exception text and traceback context.
+            logger.error("MCP tool %s failed (internal error)", name)
+            raise ToolError("TOOL_ERROR: The action could not be completed.") from None
 
 
 @mcp.tool(
@@ -318,7 +321,7 @@ def preview_order(
 @mcp.tool(
     name="approve_order",
     description=TOOL_BY_NAME["approve_order"].description,
-    annotations=ToolAnnotations(title="Approve order preview", read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False),
+    annotations=ToolAnnotations(title="Approve order preview", read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False),
     meta=_oauth_security_meta("approve_order"),
     structured_output=True,
 )
@@ -454,7 +457,10 @@ class McpAuthMiddleware:
             # with ChatGPT's required mcp/www_authenticate metadata.
             request_method = headers.get("mcp-method")
             replay_receive = receive
-            if request_method is None and not user_id:
+            if not user_id and scope.get("method", "").upper() == "POST":
+                # The routing header is untrusted input. Use the JSON-RPC body
+                # method for auth decisions so a forged `Mcp-Method: tools/call`
+                # cannot expose tools/list without a bearer token.
                 request_method, replay_receive = await _mcp_method_from_request(scope, receive)
             if request_method != "tools/call" and not user_id:
                 failure = auth_error

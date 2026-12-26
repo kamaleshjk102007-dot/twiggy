@@ -248,11 +248,11 @@ SSE event types emitted are exactly the frontend union (`src/types/index.ts`):
 
 ### MCP
 
-`/mcp` — Streamable HTTP, `Authorization: Bearer <access token>` required. Local/test mode uses existing Twiggy tokens; production requires Logto OAuth access tokens. Nine tools:
+`/mcp` — Streamable HTTP, `Authorization: Bearer <access token>` required. Local/test mode uses existing Twiggy tokens; production requires Logto OAuth access tokens. The nine discovery/order tools below are exposed, along with `update_cart_item` (10 tools total):
 
 `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `approve_order`, `place_order`, `track_order`, `cancel_order`.
 
-Every tool calls the same tool router and commerce services as the REST API and the Genie agent. Failures are returned as MCP tool errors with `isError: true` and a structured Twiggy error code/message. `update_cart_item` is internal to the agent and not exposed on `/mcp`. In production, Logto JWTs are checked against issuer, audience, signature, time claims, and each tool's required scope. Users need an explicit issuer+subject identity link; there is no email-based linking. See [docs/MCP.md](docs/MCP.md) for OAuth setup and deployment status.
+Every tool calls the same tool router and commerce services as the REST API and the Genie agent. Failures are returned as MCP tool errors with `isError: true` and a structured Twiggy error code/message. In production, Logto JWTs are checked against issuer, audience, signature, time claims, and each tool's required scope. Customers connect their own Logto identity from Profile → Account Connections; identity mapping uses verified issuer+subject, never email matching. See [docs/MCP.md](docs/MCP.md) for OAuth setup and deployment status.
 
 #### Connect with MCP Inspector
 
