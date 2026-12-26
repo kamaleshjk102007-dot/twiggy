@@ -73,6 +73,9 @@ class LLMResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     model: str = ""
     usage: dict[str, int] = field(default_factory=dict)
+    # Opaque provider response content needed to replay signed/annotated parts
+    # (for example Gemini 3 thoughtSignature) exactly on the next tool round.
+    provider_content: dict[str, Any] | None = None
 
 
 def _header_seconds(resp: httpx.Response, header: str) -> float:
@@ -157,7 +160,9 @@ class GeminiProvider:
     def _convert(self, messages: list[dict]) -> tuple[list[str], list[dict]]:
         system_parts: list[str] = []
         contents: list[dict] = []
-        for m in messages:
+        i = 0
+        while i < len(messages):
+            m = messages[i]
             role = m.get("role")
             if role == "system":
                 if m.get("content"):
@@ -165,42 +170,170 @@ class GeminiProvider:
             elif role == "user":
                 contents.append({"role": "user", "parts": [{"text": m.get("content", "")}]})
             elif role == "assistant":
+                provider_content = m.get("provider_content")
+                provider_call_names, has_provider_calls, signature_is_present = (
+                    self._provider_function_call_info(provider_content)
+                )
+                if has_provider_calls:
+                    # A function call and all corresponding responses are one
+                    # protocol exchange. Replay it only when the original model
+                    # content and its required signature are present and every
+                    # response matches by name/order.
+                    end = i + 1
+                    tool_messages: list[dict] = []
+                    while end < len(messages) and messages[end].get("role") == "tool":
+                        tool_messages.append(messages[end])
+                        end += 1
+                    response_names = [tool.get("name") for tool in tool_messages]
+                    if signature_is_present and all(provider_call_names) and response_names == provider_call_names:
+                        contents.append(provider_content)
+                        contents.append(
+                            {"role": "user", "parts": self._function_response_parts(tool_messages)}
+                        )
+                    # Missing/mismatched responses make the entire exchange
+                    # incomplete. Skip it without consuming any later user turn.
+                    i = end
+                    continue
+
+                if m.get("tool_calls"):
+                    # Legacy rows contain only reconstructed names/arguments,
+                    # not Gemini's opaque signature. Never fabricate one or send
+                    # an orphaned response for the incomplete exchange.
+                    i += 1
+                    while i < len(messages) and messages[i].get("role") == "tool":
+                        i += 1
+                    continue
+
+                if isinstance(provider_content, dict) and provider_content.get("role") == "model":
+                    contents.append(provider_content)
+                    i += 1
+                    continue
                 parts: list[dict] = []
                 if m.get("content"):
                     parts.append({"text": m["content"]})
-                for tc in m.get("tool_calls") or []:
-                    parts.append(
-                        {
-                            "functionCall": {
-                                "name": tc.get("name", ""),
-                                "args": _args_dict(tc.get("arguments")),
-                            }
-                        }
-                    )
                 if not parts:
                     parts.append({"text": ""})
                 contents.append({"role": "model", "parts": parts})
             elif role == "tool":
-                content = m.get("content", "")
-                try:
-                    parsed = json.loads(content)
-                except (TypeError, ValueError):
-                    parsed = None
-                response_obj = parsed if isinstance(parsed, dict) else {"result": content}
-                contents.append(
-                    {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "functionResponse": {
-                                    "name": m.get("name") or "tool",
-                                    "response": response_obj,
-                                }
-                            }
-                        ],
-                    }
+                # Tool rows without a preceding preserved model function call
+                # are orphaned (including legacy rows) and cannot be replayed.
+                while i < len(messages) and messages[i].get("role") == "tool":
+                    i += 1
+                continue
+            i += 1
+        return system_parts, self._merge_adjacent_user_text(contents)
+
+    @staticmethod
+    def _merge_adjacent_user_text(contents: list[dict]) -> list[dict]:
+        """Keep role ordering valid after an incomplete exchange is omitted."""
+        merged: list[dict] = []
+        for content in contents:
+            parts = content.get("parts") if isinstance(content, dict) else None
+            is_user_text = (
+                isinstance(content, dict)
+                and content.get("role") == "user"
+                and isinstance(parts, list)
+                and all(isinstance(part, dict) and set(part) == {"text"} for part in parts)
+            )
+            if (
+                is_user_text
+                and merged
+                and merged[-1].get("role") == "user"
+                and all(
+                    isinstance(part, dict) and set(part) == {"text"}
+                    for part in merged[-1].get("parts", [])
                 )
-        return system_parts, contents
+            ):
+                merged[-1]["parts"].extend(parts)
+            else:
+                merged.append(content)
+        return merged
+
+    @staticmethod
+    def _provider_function_call_info(provider_content: Any) -> tuple[list[str], bool, bool]:
+        if (
+            not isinstance(provider_content, dict)
+            or provider_content.get("role") != "model"
+            or not isinstance(provider_content.get("parts"), list)
+        ):
+            return [], False, False
+        names: list[str] = []
+        function_parts: list[dict] = []
+        for part in provider_content["parts"]:
+            if not isinstance(part, dict):
+                continue
+            if "functionCall" not in part:
+                continue
+            function_parts.append(part)
+            call = part.get("functionCall")
+            names.append(call.get("name") if isinstance(call, dict) and isinstance(call.get("name"), str) else "")
+        if not function_parts:
+            return [], False, False
+        # Gemini 3 puts the required signature on the first functionCall part;
+        # parallel calls can legitimately leave later functionCall parts bare.
+        signature = function_parts[0].get("thoughtSignature")
+        if not isinstance(signature, str):
+            signature = function_parts[0].get("thought_signature")
+        return names, True, isinstance(signature, str) and bool(signature)
+
+    @staticmethod
+    def _function_response_parts(tool_messages: list[dict]) -> list[dict]:
+        response_parts: list[dict] = []
+        for tool_message in tool_messages:
+            raw_content = tool_message.get("content", "")
+            try:
+                parsed = json.loads(raw_content)
+            except (TypeError, ValueError):
+                parsed = None
+            response_obj = parsed if isinstance(parsed, dict) else {"result": raw_content}
+            response_parts.append(
+                {
+                    "functionResponse": {
+                        "name": tool_message["name"],
+                        "response": response_obj,
+                    }
+                }
+            )
+        return response_parts
+
+    @staticmethod
+    def _safe_error_details(resp: httpx.Response) -> tuple[int, str, str]:
+        """Return allowlisted structured error details, never provider text."""
+        try:
+            payload = resp.json()
+        except (TypeError, ValueError):
+            return resp.status_code, "UNKNOWN", "UNSTRUCTURED_ERROR"
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if not isinstance(error, dict):
+            return resp.status_code, "UNKNOWN", "UNSTRUCTURED_ERROR"
+
+        raw_code = error.get("code")
+        code = raw_code if type(raw_code) is int and 100 <= raw_code <= 599 else resp.status_code
+        known_statuses = {
+            "INVALID_ARGUMENT", "PERMISSION_DENIED", "UNAUTHENTICATED", "RESOURCE_EXHAUSTED",
+            "NOT_FOUND", "FAILED_PRECONDITION", "INTERNAL", "UNAVAILABLE",
+            "DEADLINE_EXCEEDED", "UNKNOWN", "CANCELLED", "ABORTED",
+        }
+        raw_status = error.get("status")
+        status = raw_status if isinstance(raw_status, str) and raw_status in known_statuses else "UNKNOWN"
+
+        raw_message = error.get("message")
+        if not isinstance(raw_message, str) or not raw_message:
+            category = "UNSTRUCTURED_ERROR"
+        else:
+            normalized = raw_message.lower().replace("_", " ").replace("-", " ")
+            normalized = normalized.replace("thoughtsignature", "thought signature")
+            if "thought signature" in normalized:
+                category = (
+                    "MISSING_THOUGHT_SIGNATURE"
+                    if any(word in normalized for word in ("missing", "required", "include", "provide"))
+                    else "THOUGHT_SIGNATURE_REJECTED"
+                )
+            elif "functioncall" in normalized or "functionresponse" in normalized or "function call" in normalized:
+                category = "FUNCTION_CALL_HISTORY_INVALID"
+            else:
+                category = "PROVIDER_REQUEST_REJECTED"
+        return code, status, category
 
     def generate(self, messages: list[dict], tools: list | None = None, context: dict | None = None) -> LLMResponse:
         from app.agent.tool_router import gemini_tool_declarations
@@ -236,7 +369,14 @@ class GeminiProvider:
                 "AI_UNAVAILABLE",
             ) from None
         if resp.status_code != 200:
-            logger.warning("Gemini returned HTTP %s", resp.status_code)
+            google_code, google_status, message_category = self._safe_error_details(resp)
+            logger.warning(
+                "Gemini returned HTTP %s: google_code=%s google_status=%s message_category=%s",
+                resp.status_code,
+                google_code,
+                google_status,
+                message_category,
+            )
             if resp.status_code == 429:
                 raise AppError(
                     "The AI service is rate-limited right now. Please try again in a moment.",
@@ -254,7 +394,8 @@ class GeminiProvider:
         candidates = data.get("candidates") or []
         if not candidates:
             return LLMResponse(content="", model=self.model, usage=usage)
-        parts = (((candidates[0] or {}).get("content") or {}).get("parts")) or []
+        model_content = (candidates[0] or {}).get("content") or {}
+        parts = model_content.get("parts") or []
         texts: list[str] = []
         calls: list[ToolCall] = []
         for part in parts:
@@ -269,7 +410,13 @@ class GeminiProvider:
                         arguments=_args_dict(fc.get("args")),
                     )
                 )
-        return LLMResponse(content="".join(texts).strip(), tool_calls=calls, model=self.model, usage=usage)
+        return LLMResponse(
+            content="".join(texts).strip(),
+            tool_calls=calls,
+            model=self.model,
+            usage=usage,
+            provider_content=model_content if calls and isinstance(model_content, dict) else None,
+        )
 
 
 # Groq enforces tokens-per-minute. One Genie prompt can use most of the window, so

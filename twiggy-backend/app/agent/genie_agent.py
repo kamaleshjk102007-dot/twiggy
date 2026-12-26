@@ -121,8 +121,20 @@ def iter_turn(
                     stored_calls.append({"id": tool_id, "name": tc.name, "arguments": arguments})
                     call_args.append({"id": tool_id, "name": tc.name, "arguments": arguments})
 
+                if response.provider_content and stored_calls:
+                    # Keep the original Gemini model Content intact for the
+                    # follow-up request and later conversation turns.
+                    stored_calls[0]["_gemini_provider_content"] = response.provider_content
+
                 # Assistant tool-call message must come before the tool results in history
-                messages.append({"role": "assistant", "content": response.content or "", "tool_calls": stored_calls})
+                assistant_message = {
+                    "role": "assistant",
+                    "content": response.content or "",
+                    "tool_calls": stored_calls,
+                }
+                if response.provider_content:
+                    assistant_message["provider_content"] = response.provider_content
+                messages.append(assistant_message)
                 stored_results: list[dict] = []
 
                 for call in call_args:

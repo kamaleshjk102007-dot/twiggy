@@ -99,7 +99,27 @@ def to_provider_messages(system_prompt: str, history: list[ConversationMessage])
         elif row.role == "assistant":
             entry: dict = {"role": "assistant", "content": row.content or ""}
             if row.tool_calls:
-                entry["tool_calls"] = row.tool_calls
+                # Gemini's opaque provider Content must survive history replay,
+                # but it is metadata rather than part of the canonical tool call.
+                provider_content = None
+                canonical_calls = []
+                for tool_call in row.tool_calls:
+                    if not isinstance(tool_call, dict):
+                        continue
+                    if provider_content is None:
+                        candidate = tool_call.get("_gemini_provider_content")
+                        if (
+                            isinstance(candidate, dict)
+                            and candidate.get("role") == "model"
+                            and isinstance(candidate.get("parts"), list)
+                        ):
+                            provider_content = candidate
+                    canonical_calls.append(
+                        {key: value for key, value in tool_call.items() if key != "_gemini_provider_content"}
+                    )
+                entry["tool_calls"] = canonical_calls
+                if provider_content is not None:
+                    entry["provider_content"] = provider_content
             messages.append(entry)
             # Persisted tool results are replayed after the assistant tool call
             if row.tool_results:
