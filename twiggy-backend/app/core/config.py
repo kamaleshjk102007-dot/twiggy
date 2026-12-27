@@ -71,7 +71,7 @@ class Settings(BaseSettings):
     logto_client_secret: SecretStr = SecretStr("")
     logto_redirect_uri: str = ""
     logto_link_scopes: str = "openid"
-    mcp_oauth_resource: str = "https://api.twiggy.app/mcp"
+    mcp_oauth_resource: str = "https://twiggy-backend-n1g5.onrender.com/mcp"
     logto_jwks_cache_seconds: int = 300
     logto_jwks_timeout_seconds: float = 5.0
 

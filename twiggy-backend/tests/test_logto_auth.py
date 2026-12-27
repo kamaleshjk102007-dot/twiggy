@@ -24,7 +24,7 @@ def _assert_chatgpt_auth_challenge(response, expected_error: str, expected_scope
     challenge_values = result["_meta"]["mcp/www_authenticate"]
     assert isinstance(challenge_values, list) and len(challenge_values) == 1
     challenge = challenge_values[0]
-    assert 'resource_metadata="https://api.twiggy.app/.well-known/oauth-protected-resource/mcp"' in challenge
+    assert 'resource_metadata="https://twiggy-backend-n1g5.onrender.com/.well-known/oauth-protected-resource/mcp"' in challenge
     assert f'error="{expected_error}"' in challenge
     assert 'error_description="' in challenge
     if expected_scope:
@@ -222,11 +222,21 @@ def test_missing_invalid_and_expired_logto_tokens_return_tool_challenges(client,
     assert unauthenticated_list.status_code == 401
     header = unauthenticated_list.headers["www-authenticate"]
     assert "resource_metadata=\"" in header
-    assert 'error="invalid_token"' in header
-    assert 'error_description="' in header
+    assert 'error="' not in header
+    assert 'error_description="' not in header
+
+    unauthenticated_tool_call = mcp_rpc(
+        client,
+        "tools/call",
+        {"name": "search_restaurants", "arguments": {"city": "Bengaluru"}},
+        token=None,
+        protocol_version="2026-07-28",
+    )
+    assert unauthenticated_tool_call.status_code == 401
+    assert "resource_metadata=\"" in unauthenticated_tool_call.headers["www-authenticate"]
+    assert 'error="' not in unauthenticated_tool_call.headers["www-authenticate"]
 
     cases = [
-        (None, "invalid_token"),
         ("not-a-jwt", "invalid_token"),
         (logto_tokens(expires_delta=timedelta(seconds=-10)), "invalid_token"),
     ]
@@ -241,14 +251,10 @@ def test_missing_invalid_and_expired_logto_tokens_return_tool_challenges(client,
         assert response.status_code == 200, response.text
         _assert_chatgpt_auth_challenge(response, expected_error)
 
-    legacy = mcp_rpc(
-        client,
-        "tools/call",
-        {"name": "search_restaurants", "arguments": {"city": "Bengaluru"}},
-        token=None,
-    )
-    assert legacy.status_code == 200, legacy.text
-    _assert_chatgpt_auth_challenge(legacy, "invalid_token")
+    invalid_list = mcp_rpc(client, "tools/list", {}, token="not-a-jwt")
+    assert invalid_list.status_code == 401
+    assert 'error="invalid_token"' in invalid_list.headers["www-authenticate"]
+    assert 'error_description="' in invalid_list.headers["www-authenticate"]
 
 
 def test_unmapped_and_disabled_logto_users_are_rejected(client, monkeypatch, logto_tokens):

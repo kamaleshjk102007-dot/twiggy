@@ -12,7 +12,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(401)
         self.send_header(
             "WWW-Authenticate",
-            'Bearer resource_metadata="https://api.twiggy.app/.well-known/oauth-protected-resource/mcp"',
+            'Bearer resource_metadata="https://twiggy-backend-n1g5.onrender.com/.well-known/oauth-protected-resource/mcp"',
         )
         self.send_header("Content-Length", "0")
         self.send_header("Connection", "close")

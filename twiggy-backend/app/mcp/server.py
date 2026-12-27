@@ -58,22 +58,26 @@ def _resource_metadata_url() -> str:
     return f"{resource.split('/mcp', 1)[0]}/.well-known/oauth-protected-resource/mcp"
 
 
-def _oauth_challenge(error: str, description: str, required_scope: str | None = None) -> str:
+def _oauth_challenge(
+    error: str | None = None,
+    description: str | None = None,
+    required_scope: str | None = None,
+) -> str:
     def quote(value: str) -> str:
         return value.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
 
-    fields = [
-        f'Bearer resource_metadata="{_resource_metadata_url()}"',
-        f'error="{quote(error)}"',
-        f'error_description="{quote(description)}"',
-    ]
+    fields = [f'Bearer resource_metadata="{_resource_metadata_url()}"']
+    if error is not None:
+        fields.append(f'error="{quote(error)}"')
+    if description is not None:
+        fields.append(f'error_description="{quote(description)}"')
     if required_scope:
         fields.append(f'scope="{quote(required_scope)}"')
     return ", ".join(fields)
 
 
 def _oauth_tool_error(
-    error: str,
+    error: str | None,
     description: str,
     *,
     required_scope: str | None = None,
@@ -81,7 +85,13 @@ def _oauth_tool_error(
     return CallToolResult(
         content=[TextContent(type="text", text=f"AUTH_REQUIRED: {description}")],
         isError=True,
-        _meta={"mcp/www_authenticate": [_oauth_challenge(error, description, required_scope)]},
+        # RFC 6750 omits OAuth error parameters when no bearer credential was
+        # supplied. Keep the human-readable explanation in tool content only.
+        _meta={
+            "mcp/www_authenticate": [
+                _oauth_challenge(error, description if error is not None else None, required_scope)
+            ]
+        },
     )
 
 
@@ -95,6 +105,8 @@ def _authentication_tool_error(required_scope: str | None = None) -> CallToolRes
 
     failure = current_mcp_auth_failure.get()
     code = failure[0] if failure else "UNAUTHORIZED"
+    if code == "UNAUTHORIZED":
+        return _oauth_tool_error(None, "A Logto access token is required.")
     if code in {"IDENTITY_NOT_LINKED", "USER_DISABLED"}:
         return _oauth_tool_error("access_denied", "This Logto identity is not linked to an active Twiggy account.")
     if code == "TOKEN_INVALID":
@@ -462,12 +474,15 @@ class McpAuthMiddleware:
                 # method for auth decisions so a forged `Mcp-Method: tools/call`
                 # cannot expose tools/list without a bearer token.
                 request_method, replay_receive = await _mcp_method_from_request(scope, receive)
-            if request_method != "tools/call" and not user_id:
+            if not user_id and (not token or request_method != "tools/call"):
                 failure = auth_error
-                challenge_error = "invalid_token"
+                challenge_error = "invalid_token" if token else None
                 if failure.code in {"IDENTITY_NOT_LINKED", "USER_DISABLED"}:
                     challenge_error = "access_denied"
-                challenge = _oauth_challenge(challenge_error, failure.message)
+                challenge = _oauth_challenge(
+                    challenge_error,
+                    failure.message if challenge_error is not None else None,
+                )
                 body = json.dumps({"detail": failure.message, "code": failure.code}).encode("utf-8")
                 await send(
                     {

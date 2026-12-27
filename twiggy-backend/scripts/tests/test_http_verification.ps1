@@ -3,7 +3,7 @@ $backendRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $python = Join-Path $backendRoot ".venv\Scripts\python.exe"
 . (Join-Path $backendRoot "scripts\http_verification.ps1")
 
-$expectedMetadata = "https://api.twiggy.app/.well-known/oauth-protected-resource/mcp"
+$expectedMetadata = "https://twiggy-backend-n1g5.onrender.com/.well-known/oauth-protected-resource/mcp"
 $client = New-StagingHttpClient -TimeoutSeconds 3
 try {
     if ($client.GetType().FullName -ne "System.Net.Http.HttpClient") {

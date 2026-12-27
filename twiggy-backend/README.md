@@ -136,6 +136,36 @@ python scripts/run_production_migrations.py `
 
 Only after reviewing a passing preflight and obtaining explicit owner authorization for that execution, run the same command without `--preflight-only`. Do not use `alembic upgrade head` directly against production.
 
+### Production catalog import
+
+`scripts/import_production_catalog.py` is a separate, manual tool for copying only the restaurants and dishes from the isolated local `twiggy_test` database to the approved Neon production target. It never runs migrations and has no upsert path. The source must be the isolated cluster at `127.0.0.1:51556/twiggy_test` under `%LOCALAPPDATA%\Twiggy\pgdata-test-51556`; the tool verifies the live PostgreSQL identity and reads in a read-only transaction. It rejects source counts other than 120 restaurants and 3,000 dishes, duplicate IDs, orphan dishes, schema differences, and a destination where either catalog table is nonempty.
+
+The tool defaults to a read-only dry run. It validates the explicit `TWIGGY_PRODUCTION_DATABASE_URL` against the approved Neon hostname, database `neondb`, port `5432`, and `sslmode=verify-full`, then requires both `PGSSLROOTCERT` and `TWIGGY_PGSSLROOTCERT_SHA256`. It reuses the production migration runner's CA validation, SHA-256 pin, and protected CA snapshot; system-trust fallback is rejected for this importer. The destination connection must report active client-side TLS. Dry-run mode also checks the destination schema and emptiness but performs no inserts. Actual execution inserts restaurants before dishes in one destination transaction, verifies counts, every imported row and relationship before commit, and rolls back on a failed check.
+
+Set the variables in a dedicated PowerShell session using values supplied through the approved secret-handling process. Do not put real values in shell history, source control, or documentation:
+
+```powershell
+$env:TWIGGY_PRODUCTION_DATABASE_URL = '<approved Neon URL with sslmode=verify-full>'
+$env:PGSSLROOTCERT = '<absolute path to the approved CA bundle>'
+$env:TWIGGY_PGSSLROOTCERT_SHA256 = '<approved SHA-256 fingerprint>'
+```
+
+Run a dry run first:
+
+```powershell
+./.venv/Scripts/python.exe scripts/import_production_catalog.py
+```
+
+Add `--dry-run` to make the non-writing mode explicit; it is the default.
+
+Only after reviewing the dry-run output and receiving explicit owner authorization for the catalog write, execute:
+
+```powershell
+./.venv/Scripts/python.exe scripts/import_production_catalog.py --execute
+```
+
+The import command does not print the destination URL or credentials. Do not run `--execute` against a database that already contains either catalog table's rows. Do not use this procedure to seed other tables or to update/replace the catalog.
+
 Create a normal account from the CLI (optional):
 
 ```bash
@@ -163,6 +193,7 @@ See `.env.example` for the full commented list.
 | Variable | Purpose |
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL URL (`postgresql+psycopg://...`; Supabase connection string works) |
+| `TWIGGY_PRODUCTION_DATABASE_URL` | Explicit destination URL used only by the manual production catalog import; must match the approved Neon target and use `sslmode=verify-full` |
 | `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` | Reserved for Supabase features; SQL access uses `DATABASE_URL` |
 | `JWT_SECRET`, `JWT_ALGORITHM`, `ACCESS_TOKEN_EXPIRE_MINUTES`, `REFRESH_TOKEN_EXPIRE_DAYS` | Token settings |
 | `AI_PROVIDER`, `GEMINI_MODEL`, `GROQ_MODEL`, `GEMINI_API_KEY`, `GROQ_API_KEY` | AI provider (`gemini` / `groq` / `rules`) and independent model identifiers for Gemini and Groq |

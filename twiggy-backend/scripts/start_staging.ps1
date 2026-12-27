@@ -128,7 +128,7 @@ $scopedVariables = @{
     MCP_AUTH_MODE = "logto"
     LOGTO_ISSUER = "https://c9neye.logto.app/oidc"
     LOGTO_JWKS_URI = "https://c9neye.logto.app/oidc/jwks"
-    MCP_OAUTH_RESOURCE = "https://api.twiggy.app/mcp"
+    MCP_OAUTH_RESOURCE = "https://twiggy-backend-n1g5.onrender.com/mcp"
     PUBLIC_BASE_URL = "http://localhost:$ApiPort"
     FRONTEND_URL = "http://localhost:3000"
     MCP_ALLOWED_HOSTS = "localhost:$ApiPort,127.0.0.1:$ApiPort"
@@ -328,7 +328,7 @@ print("MCP_AUTH_MODE=LOGTO")
     $actualScopes = @($metadata.scopes_supported | ForEach-Object { [string]$_ })
     $scopeDifference = Compare-Object -ReferenceObject $expectedScopes -DifferenceObject $actualScopes
     $metadataOk = (
-        $metadata.resource -eq "https://api.twiggy.app/mcp" -and
+        $metadata.resource -eq "https://twiggy-backend-n1g5.onrender.com/mcp" -and
         @($metadata.authorization_servers) -contains "https://c9neye.logto.app/oidc" -and
         $scopeDifference.Count -eq 0
     )
@@ -340,7 +340,7 @@ print("MCP_AUTH_MODE=LOGTO")
 
     $mcpChallenge = Invoke-McpAuthenticationChallengeCheck `
         -Uri "http://127.0.0.1:$ApiPort/mcp" `
-        -ExpectedResourceMetadataUrl "https://api.twiggy.app/.well-known/oauth-protected-resource/mcp" `
+        -ExpectedResourceMetadataUrl "https://twiggy-backend-n1g5.onrender.com/.well-known/oauth-protected-resource/mcp" `
         -TimeoutSeconds 5
     if (-not $mcpChallenge.IsValid) {
         Stop-OwnedApiProcess -Process $apiProcess
