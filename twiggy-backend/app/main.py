@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.api import account_connections, auth, cart, genie, orders, profile, restaurants
-from app.core.config import settings, validate_production_settings
+from app.core.config import production_ca_diagnostic, settings, validate_production_settings
 from app.core.exceptions import register_exception_handlers
 from app.database.connection import engine
 from app.database.runtime_tls import install_runtime_ca_snapshot
@@ -34,10 +34,26 @@ def _runtime_ca_snapshot_if_required():
     return None
 
 
+def _log_production_ca_diagnostics() -> None:
+    if not settings.is_production:
+        return
+    diagnostic = production_ca_diagnostic()
+    logger.warning(
+        "Production CA diagnostics file_exists=%s readable=%s regular_file=%s "
+        "sha256_match=%s validation_category=%s",
+        diagnostic["file_exists"],
+        diagnostic["file_readable"],
+        diagnostic["regular_file"],
+        diagnostic["sha256_match"],
+        diagnostic["validation_category"],
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from app.mcp.server import mcp
 
+    _log_production_ca_diagnostics()
     validate_production_settings()
     simulator_task: asyncio.Task | None = None
     runtime_ca_snapshot = _runtime_ca_snapshot_if_required()

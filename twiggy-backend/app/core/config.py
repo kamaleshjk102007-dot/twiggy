@@ -1,7 +1,10 @@
 """Application configuration loaded from environment / .env file."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
+import stat
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
@@ -146,6 +149,74 @@ def get_settings() -> Settings:
 
 
 settings = get_settings()
+
+
+def production_ca_diagnostic(environment: Mapping[str, str] | None = None) -> dict[str, bool | str]:
+    """Return sanitized CA-file facts for startup diagnosis without changing validation.
+
+    Only booleans and fixed category labels are returned. The configured path,
+    pin, certificate bytes, and underlying exception details are never exposed.
+    """
+    active_environment = os.environ if environment is None else environment
+    path_value = active_environment.get("PGSSLROOTCERT", "")
+    pin_value = active_environment.get("TWIGGY_PGSSLROOTCERT_SHA256", "").lower()
+    file_exists = False
+    file_readable = False
+    regular_file = False
+    sha256_match = False
+    bundle: bytes | None = None
+
+    if path_value:
+        try:
+            path = Path(path_value)
+            file_info = path.lstat()
+            file_exists = True
+            is_reparse_point = bool(
+                getattr(file_info, "st_file_attributes", 0)
+                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            )
+            regular_file = (
+                stat.S_ISREG(file_info.st_mode)
+                and not stat.S_ISLNK(file_info.st_mode)
+                and not is_reparse_point
+            )
+            if regular_file:
+                bundle = path.read_bytes()
+                file_readable = True
+        except (OSError, ValueError, TypeError):
+            pass
+
+    if bundle is not None and len(pin_value) == 64:
+        try:
+            int(pin_value, 16)
+            sha256_match = hmac.compare_digest(hashlib.sha256(bundle).hexdigest(), pin_value)
+        except (ValueError, TypeError):
+            sha256_match = False
+
+    from scripts import run_production_migrations as migration_runner
+
+    try:
+        trust = migration_runner.validate_libpq_environment(active_environment)
+    except migration_runner._CaConfigurationError as exc:
+        category = (
+            exc.category
+            if exc.category in migration_runner._CA_CONFIGURATION_CATEGORIES
+            else "CA_CONFIGURATION_UNEXPECTED"
+        )
+    except migration_runner.MigrationPreflightError:
+        category = "CA_CONFIGURATION_UNEXPECTED"
+    except Exception:
+        category = "CA_CONFIGURATION_UNEXPECTED"
+    else:
+        category = "CA_VALIDATION_OK" if trust.mode == "custom" else "CA_SYSTEM_TRUST_NOT_ALLOWED"
+
+    return {
+        "file_exists": file_exists,
+        "file_readable": file_readable,
+        "regular_file": regular_file,
+        "sha256_match": sha256_match,
+        "validation_category": category,
+    }
 
 
 def _production_database_configuration_errors(

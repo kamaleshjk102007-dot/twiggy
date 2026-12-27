@@ -102,6 +102,67 @@ def test_production_ca_file_and_pin_are_validated(tmp_path):
     assert errors == []
 
 
+def test_production_ca_diagnostic_reports_only_safe_fields_for_valid_bundle(tmp_path):
+    path = tmp_path / "private-ca-bundle.pem"
+    fingerprint = _ca_file(path)
+
+    diagnostic = config.production_ca_diagnostic(_ca_environment(path, fingerprint))
+
+    assert diagnostic == {
+        "file_exists": True,
+        "file_readable": True,
+        "regular_file": True,
+        "sha256_match": True,
+        "validation_category": "CA_VALIDATION_OK",
+    }
+    assert str(path) not in repr(diagnostic)
+    assert fingerprint not in repr(diagnostic)
+
+
+@pytest.mark.parametrize(
+    ("file_state", "expected_category", "expected_exists", "expected_readable", "expected_regular", "expected_pin"),
+    [
+        ("missing", "CA_PATH_INVALID", False, False, False, False),
+        ("directory", "CA_PATH_INVALID", True, False, False, False),
+        ("pin_mismatch", "CA_PIN_MISMATCH", True, True, True, False),
+        ("invalid_pem", "CA_PEM_EMPTY", True, True, True, True),
+    ],
+)
+def test_production_ca_diagnostic_distinguishes_safe_failure_category(
+    tmp_path,
+    file_state,
+    expected_category,
+    expected_exists,
+    expected_readable,
+    expected_regular,
+    expected_pin,
+):
+    path = tmp_path / "sensitive-local-ca-name.pem"
+    if file_state == "missing":
+        environment = _ca_environment(path, "a" * 64)
+    elif file_state == "directory":
+        path.mkdir()
+        environment = _ca_environment(path, "a" * 64)
+    elif file_state == "pin_mismatch":
+        _ca_file(path)
+        environment = _ca_environment(path, "b" * 64)
+    else:
+        contents = b""
+        path.write_bytes(contents)
+        environment = _ca_environment(path, hashlib.sha256(contents).hexdigest())
+
+    diagnostic = config.production_ca_diagnostic(environment)
+
+    assert diagnostic == {
+        "file_exists": expected_exists,
+        "file_readable": expected_readable,
+        "regular_file": expected_regular,
+        "sha256_match": expected_pin,
+        "validation_category": expected_category,
+    }
+    assert str(path) not in repr(diagnostic)
+
+
 def test_production_rejects_missing_ca_file_without_exposing_path(tmp_path):
     missing = tmp_path / "private-ca-bundle.pem"
     errors = config._production_database_configuration_errors(

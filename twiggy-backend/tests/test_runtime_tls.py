@@ -158,3 +158,33 @@ def test_local_configuration_does_not_install_production_ca_snapshot(monkeypatch
     )
 
     assert main._runtime_ca_snapshot_if_required() is None
+
+
+def test_production_startup_logs_safe_ca_diagnostics_before_validation(monkeypatch, caplog):
+    monkeypatch.setattr(main.settings, "app_env", "production")
+    monkeypatch.setattr(main.settings, "order_simulator_enabled", False)
+    events = []
+    diagnostic = {
+        "file_exists": True,
+        "file_readable": True,
+        "regular_file": True,
+        "sha256_match": False,
+        "validation_category": "CA_PIN_MISMATCH",
+    }
+    monkeypatch.setattr(main, "production_ca_diagnostic", lambda: events.append("diagnostic") or diagnostic)
+    monkeypatch.setattr(main, "validate_production_settings", lambda: events.append("validation"))
+    monkeypatch.setattr(main, "_runtime_ca_snapshot_if_required", lambda: None)
+    monkeypatch.setattr(main, "_order_simulator_should_start", lambda: False)
+    caplog.set_level("WARNING", logger="twiggy.main")
+
+    async def start_app():
+        async with main.lifespan(main.app):
+            pass
+
+    asyncio.run(start_app())
+
+    assert events == ["diagnostic", "validation"]
+    assert (
+        "Production CA diagnostics file_exists=True readable=True regular_file=True "
+        "sha256_match=False validation_category=CA_PIN_MISMATCH"
+    ) in caplog.text
