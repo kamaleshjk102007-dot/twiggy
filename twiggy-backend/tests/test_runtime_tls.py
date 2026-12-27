@@ -58,7 +58,8 @@ def _capture_event_listener(monkeypatch):
     return captured
 
 
-def test_runtime_snapshot_is_pinned_and_engine_uses_snapshot_path(monkeypatch, tmp_path):
+def test_runtime_snapshot_is_pinned_and_engine_uses_snapshot_path(monkeypatch, tmp_path, caplog):
+    caplog.set_level("INFO", logger="twiggy.runtime_tls")
     source = tmp_path / "original-ca.pem"
     original_bytes, fingerprint = _write_ca(source)
     events = _capture_event_listener(monkeypatch)
@@ -76,7 +77,156 @@ def test_runtime_snapshot_is_pinned_and_engine_uses_snapshot_path(monkeypatch, t
     assert connection_parameters["sslrootcert"] == str(snapshot_path)
     assert snapshot_path.read_bytes() == original_bytes
 
+    for stage in (
+        "SOURCE_REVALIDATION",
+        "SNAPSHOT_READ_PIN",
+        "SNAPSHOT_CREATE_WRITE",
+        "SNAPSHOT_VERIFY",
+        "ENGINE_LISTENER",
+    ):
+        assert f"stage={stage} status=complete" in caplog.text
+
     runtime.close()
+
+
+def _assert_safe_stage_failure(caplog, stage: str, category: str, *sensitive_values: str) -> None:
+    assert f"runtime_ca_snapshot stage={stage} status=failed error_category={category}" in caplog.text
+    for value in sensitive_values:
+        assert value not in caplog.text
+
+
+def test_runtime_source_revalidation_failure_is_sanitized(monkeypatch, caplog):
+    marker = "private-ca-error-message"
+    monkeypatch.setattr(
+        runtime_tls,
+        "validate_libpq_environment",
+        lambda _env: (_ for _ in ()).throw(
+            migration_runner._CaConfigurationError("CA_PIN_MISMATCH", marker)
+        ),
+    )
+    caplog.set_level("INFO", logger="twiggy.runtime_tls")
+
+    with pytest.raises(RuntimeError, match="Production CA snapshot setup failed") as error:
+        runtime_tls.install_runtime_ca_snapshot(SimpleNamespace(dispose=lambda: None), {})
+
+    assert marker not in str(error.value)
+    _assert_safe_stage_failure(caplog, "SOURCE_REVALIDATION", "CA_PIN_MISMATCH", marker)
+
+
+def test_runtime_snapshot_read_pin_failure_is_sanitized(monkeypatch, tmp_path, caplog):
+    source = tmp_path / "source-ca.pem"
+    _contents, fingerprint = _write_ca(source)
+    marker = str(source)
+    original_read = migration_runner._read_pinned_ca_bundle
+    calls = 0
+
+    def fail_snapshot_read(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise FileNotFoundError(marker)
+        return original_read(*args)
+
+    monkeypatch.setattr(migration_runner, "_read_pinned_ca_bundle", fail_snapshot_read)
+    caplog.set_level("INFO", logger="twiggy.runtime_tls")
+
+    with pytest.raises(RuntimeError, match="Production CA snapshot setup failed"):
+        runtime_tls.install_runtime_ca_snapshot(
+            SimpleNamespace(dispose=lambda: None), _environment(source, fingerprint)
+        )
+
+    _assert_safe_stage_failure(caplog, "SNAPSHOT_READ_PIN", "FILE_NOT_FOUND", marker)
+
+
+def test_runtime_snapshot_create_write_failure_is_sanitized(monkeypatch, tmp_path, caplog):
+    source = tmp_path / "source-ca.pem"
+    _contents, fingerprint = _write_ca(source)
+    marker = str(source)
+    monkeypatch.setattr(
+        migration_runner,
+        "_create_private_snapshot_directory",
+        lambda: (_ for _ in ()).throw(PermissionError(marker)),
+    )
+    caplog.set_level("INFO", logger="twiggy.runtime_tls")
+
+    with pytest.raises(RuntimeError, match="Production CA snapshot setup failed") as error:
+        runtime_tls.install_runtime_ca_snapshot(
+            SimpleNamespace(dispose=lambda: None), _environment(source, fingerprint)
+        )
+
+    assert marker not in str(error.value)
+    _assert_safe_stage_failure(caplog, "SNAPSHOT_CREATE_WRITE", "PERMISSION_ERROR", marker)
+
+
+def test_runtime_snapshot_verify_failure_is_sanitized(monkeypatch, tmp_path, caplog):
+    source = tmp_path / "source-ca.pem"
+    _contents, fingerprint = _write_ca(source)
+    marker = str(source)
+    monkeypatch.setattr(
+        migration_runner._CaSnapshot,
+        "verify",
+        lambda _self: (_ for _ in ()).throw(migration_runner.MigrationPreflightError(marker)),
+    )
+    caplog.set_level("INFO", logger="twiggy.runtime_tls")
+
+    with pytest.raises(RuntimeError, match="Production CA snapshot setup failed") as error:
+        runtime_tls.install_runtime_ca_snapshot(
+            SimpleNamespace(dispose=lambda: None), _environment(source, fingerprint)
+        )
+
+    assert marker not in str(error.value)
+    _assert_safe_stage_failure(caplog, "SNAPSHOT_VERIFY", "MIGRATION_PREFLIGHT_ERROR", marker)
+
+
+def test_runtime_engine_listener_failure_is_sanitized(monkeypatch, tmp_path, caplog):
+    source = tmp_path / "source-ca.pem"
+    _contents, fingerprint = _write_ca(source)
+    marker = str(source)
+    monkeypatch.setattr(
+        runtime_tls.event,
+        "listen",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError(marker)),
+    )
+    caplog.set_level("INFO", logger="twiggy.runtime_tls")
+
+    with pytest.raises(RuntimeError, match="Production CA snapshot setup failed") as error:
+        runtime_tls.install_runtime_ca_snapshot(
+            SimpleNamespace(dispose=lambda: None), _environment(source, fingerprint)
+        )
+
+    assert marker not in str(error.value)
+    _assert_safe_stage_failure(caplog, "ENGINE_LISTENER", "RUNTIME_ERROR", marker)
+
+
+def test_runtime_cleanup_failure_is_sanitized(monkeypatch, tmp_path, caplog):
+    source = tmp_path / "source-ca.pem"
+    _contents, fingerprint = _write_ca(source)
+    marker = str(source)
+    monkeypatch.setattr(
+        runtime_tls.event,
+        "listen",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError("listener failed")),
+    )
+    original_cleanup = migration_runner._CaSnapshot.cleanup
+
+    def cleanup_then_raise(snapshot):
+        original_cleanup(snapshot)
+        raise PermissionError(marker)
+
+    monkeypatch.setattr(
+        migration_runner._CaSnapshot,
+        "cleanup",
+        cleanup_then_raise,
+    )
+    caplog.set_level("INFO", logger="twiggy.runtime_tls")
+
+    with pytest.raises(RuntimeError, match="Production CA snapshot setup failed") as error:
+        runtime_tls.install_runtime_ca_snapshot(
+            SimpleNamespace(dispose=lambda: None), _environment(source, fingerprint)
+        )
+
+    assert marker not in str(error.value)
+    _assert_safe_stage_failure(caplog, "CLEANUP", "PERMISSION_ERROR", marker)
 
 
 def test_runtime_snapshot_detects_modified_snapshot_before_new_connection(monkeypatch, tmp_path):

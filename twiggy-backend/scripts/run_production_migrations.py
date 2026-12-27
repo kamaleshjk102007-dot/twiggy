@@ -38,7 +38,7 @@ from datetime import timezone
 from pathlib import Path
 from pathlib import PurePosixPath
 from types import MappingProxyType
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence, TypeVar
 from urllib.parse import urlsplit
 
 from alembic.config import Config
@@ -67,6 +67,7 @@ ALLOWED_QUERY = "sslmode=verify-full"
 CA_FINGERPRINT_ENV = "TWIGGY_PGSSLROOTCERT_SHA256"
 _RENDER_SECRET_PREFIX = "/etc/secrets/"
 _RENDER_SECRETS_ROOT = Path("/etc/secrets")
+_T = TypeVar("_T")
 _CONTEXT_SEAL = object()
 _SAFE_SQLSTATES = frozenset(
     {
@@ -1325,7 +1326,14 @@ def _create_private_snapshot_directory() -> Path:
         raise MigrationPreflightError("Unable to create a private Windows CA snapshot directory") from None
 
 
-def _create_ca_snapshot(source: _TrustConfig) -> tuple[_TrustConfig, _CaSnapshot | None]:
+def _create_ca_snapshot(
+    source: _TrustConfig,
+    *,
+    stage_runner: Callable[[str, Callable[[], _T]], _T] | None = None,
+) -> tuple[_TrustConfig, _CaSnapshot | None]:
+    def run_stage(name: str, operation: Callable[[], _T]) -> _T:
+        return stage_runner(name, operation) if stage_runner is not None else operation()
+
     if source.mode == "system":
         return source, None
     if source.source_path is None or source.fingerprint is None:
@@ -1333,27 +1341,47 @@ def _create_ca_snapshot(source: _TrustConfig) -> tuple[_TrustConfig, _CaSnapshot
     # The caller has just validated this source. Re-read and verify the pinned
     # bytes before snapshotting so a file replacement is rejected without
     # re-parsing the whole bundle a second time.
-    _resolved, original_bytes, fingerprint = _read_pinned_ca_bundle(source.source_path, source.fingerprint)
-    directory = _create_private_snapshot_directory()
-    snapshot_path = directory / "root-ca.pem"
-    snapshot = _CaSnapshot(directory, snapshot_path, fingerprint)
+    _resolved, original_bytes, fingerprint = run_stage(
+        "SNAPSHOT_READ_PIN", lambda: _read_pinned_ca_bundle(source.source_path, source.fingerprint)
+    )
+
+    def create_and_write_snapshot() -> _CaSnapshot:
+        directory = _create_private_snapshot_directory()
+        snapshot_path = directory / "root-ca.pem"
+        snapshot = _CaSnapshot(directory, snapshot_path, fingerprint)
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | (getattr(os, "O_BINARY", 0) if os.name == "nt" else 0)
+            descriptor = os.open(snapshot_path, flags, 0o600)
+            with os.fdopen(descriptor, "wb") as snapshot_file:
+                snapshot_file.write(original_bytes)
+                snapshot_file.flush()
+                os.fsync(snapshot_file.fileno())
+            return snapshot
+        except BaseException as error:
+            try:
+                run_stage("CLEANUP", snapshot.cleanup)
+            except BaseException:
+                raise MigrationPreflightError("Private CA snapshot creation and cleanup failed") from None
+            if stage_runner is not None:
+                raise
+            if isinstance(error, (MigrationPreflightError, KeyboardInterrupt, SystemExit)):
+                raise
+            raise MigrationPreflightError("Unable to create or validate the private CA snapshot") from None
+
+    snapshot = run_stage("SNAPSHOT_CREATE_WRITE", create_and_write_snapshot)
     try:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | (getattr(os, "O_BINARY", 0) if os.name == "nt" else 0)
-        descriptor = os.open(snapshot_path, flags, 0o600)
-        with os.fdopen(descriptor, "wb") as snapshot_file:
-            snapshot_file.write(original_bytes)
-            snapshot_file.flush()
-            os.fsync(snapshot_file.fileno())
-        snapshot.verify()
-        return _TrustConfig("custom", str(snapshot_path), fingerprint, source.source_path), snapshot
+        run_stage("SNAPSHOT_VERIFY", snapshot.verify)
     except BaseException as error:
         try:
-            snapshot.cleanup()
+            run_stage("CLEANUP", snapshot.cleanup)
         except BaseException:
-            raise MigrationPreflightError("Private CA snapshot creation and cleanup failed") from None
-        if isinstance(error, (MigrationPreflightError, KeyboardInterrupt, SystemExit)):
+            raise MigrationPreflightError("Private CA snapshot verification and cleanup failed") from None
+        if isinstance(error, (KeyboardInterrupt, SystemExit)):
             raise
-        raise MigrationPreflightError("Unable to create or validate the private CA snapshot") from None
+        if stage_runner is None and not isinstance(error, MigrationPreflightError):
+            raise MigrationPreflightError("Unable to create or validate the private CA snapshot") from None
+        raise
+    return _TrustConfig("custom", str(snapshot.path), fingerprint, source.source_path), snapshot
 
 
 def _get_trust_config(environment: Mapping[str, str]) -> _TrustConfig:

@@ -2,16 +2,75 @@
 from __future__ import annotations
 
 import os
+import logging
 from collections.abc import Mapping
+from typing import Callable, TypeVar
 
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 
 from scripts.run_production_migrations import (
+    _CA_CONFIGURATION_CATEGORIES,
+    _CaConfigurationError,
     _CaSnapshot,
     _create_ca_snapshot,
+    MigrationPreflightError,
     validate_libpq_environment,
 )
+
+logger = logging.getLogger("twiggy.runtime_tls")
+_STAGES = frozenset(
+    {
+        "SOURCE_REVALIDATION",
+        "SNAPSHOT_READ_PIN",
+        "SNAPSHOT_CREATE_WRITE",
+        "SNAPSHOT_VERIFY",
+        "ENGINE_LISTENER",
+        "CLEANUP",
+    }
+)
+_T = TypeVar("_T")
+
+
+def _safe_error_category(error: BaseException) -> str:
+    if isinstance(error, _CaConfigurationError):
+        return error.category if error.category in _CA_CONFIGURATION_CATEGORIES else "CA_CONFIGURATION_UNEXPECTED"
+    if isinstance(error, MigrationPreflightError):
+        return "MIGRATION_PREFLIGHT_ERROR"
+    if isinstance(error, PermissionError):
+        return "PERMISSION_ERROR"
+    if isinstance(error, FileNotFoundError):
+        return "FILE_NOT_FOUND"
+    if isinstance(error, OSError):
+        return "FILESYSTEM_ERROR"
+    if isinstance(error, KeyboardInterrupt):
+        return "INTERRUPTED"
+    if isinstance(error, SystemExit):
+        return "SYSTEM_EXIT"
+    if isinstance(error, TypeError):
+        return "TYPE_ERROR"
+    if isinstance(error, ValueError):
+        return "VALUE_ERROR"
+    if isinstance(error, RuntimeError):
+        return "RUNTIME_ERROR"
+    return "UNEXPECTED_ERROR"
+
+
+def _run_stage(stage: str, operation: Callable[[], _T]) -> _T:
+    if stage not in _STAGES:
+        raise ValueError("Unknown runtime TLS stage")
+    logger.info("runtime_ca_snapshot stage=%s status=started", stage)
+    try:
+        result = operation()
+    except BaseException as error:
+        logger.warning(
+            "runtime_ca_snapshot stage=%s status=failed error_category=%s",
+            stage,
+            _safe_error_category(error),
+        )
+        raise
+    logger.info("runtime_ca_snapshot stage=%s status=complete", stage)
+    return result
 
 
 class RuntimeCaSnapshot:
@@ -35,19 +94,19 @@ class RuntimeCaSnapshot:
         failure = False
         if self._listener_installed:
             try:
-                event.remove(self._engine, "do_connect", self._listener)
+                _run_stage("CLEANUP", lambda: event.remove(self._engine, "do_connect", self._listener))
             except Exception:
                 failure = True
             finally:
                 self._listener_installed = False
 
         try:
-            self._engine.dispose()
+            _run_stage("CLEANUP", self._engine.dispose)
         except Exception:
             failure = True
 
         try:
-            self._snapshot.cleanup()
+            _run_stage("CLEANUP", self._snapshot.cleanup)
         except Exception:
             failure = True
 
@@ -72,32 +131,41 @@ def install_runtime_ca_snapshot(
     listener = None
     listener_installed = False
     try:
-        source = validate_libpq_environment(active_environment)
-        if source.mode != "custom":
-            raise RuntimeError("Custom production CA is required")
+        def validate_source():
+            source_config = validate_libpq_environment(active_environment)
+            if source_config.mode != "custom":
+                raise RuntimeError("Custom production CA is required")
+            return source_config
 
-        protected, snapshot = _create_ca_snapshot(source)
-        if snapshot is None or protected.mode != "custom":
-            raise RuntimeError("Protected production CA snapshot was not created")
+        source = _run_stage("SOURCE_REVALIDATION", validate_source)
+
+        protected, snapshot = _create_ca_snapshot(source, stage_runner=_run_stage)
+
+        def verify_snapshot_setup():
+            if snapshot is None or protected.mode != "custom":
+                raise RuntimeError("Protected production CA snapshot was not created")
+            return snapshot
+
+        snapshot = _run_stage("SNAPSHOT_CREATE_WRITE", verify_snapshot_setup)
 
         def use_snapshot(_dialect, _connection_record, _arguments, connection_parameters) -> None:
             snapshot.verify()
             connection_parameters["sslrootcert"] = str(snapshot.path)
 
         listener = use_snapshot
-        event.listen(engine, "do_connect", listener)
+        _run_stage("ENGINE_LISTENER", lambda: event.listen(engine, "do_connect", listener))
         listener_installed = True
-        snapshot.verify()
+        _run_stage("SNAPSHOT_VERIFY", snapshot.verify)
         return RuntimeCaSnapshot(engine, snapshot, listener)
     except BaseException as error:
         if listener_installed and listener is not None:
             try:
-                event.remove(engine, "do_connect", listener)
+                _run_stage("CLEANUP", lambda: event.remove(engine, "do_connect", listener))
             except Exception:
                 pass
         if snapshot is not None:
             try:
-                snapshot.cleanup()
+                _run_stage("CLEANUP", snapshot.cleanup)
             except Exception:
                 pass
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
