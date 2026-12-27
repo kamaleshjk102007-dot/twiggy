@@ -1404,10 +1404,12 @@ def test_render_secret_file_path_is_allowed_and_still_pinned(tmp_path, monkeypat
 
 
 def test_render_secret_path_accepts_link_only_when_resolved_target_stays_inside_root(tmp_path, monkeypatch):
-    root, target, configured_path, fingerprint = _render_secret_fixture(tmp_path, monkeypatch)
+    root, _target, configured_path, _fingerprint = _render_secret_fixture(tmp_path, monkeypatch)
+    nested = root / "managed"
+    nested.mkdir()
+    target = nested / "bundle-target.pem"
+    fingerprint, _ = _ca_bundle(target)
     link = root / "mozilla-cacert.pem"
-    target.rename(root / "bundle-target.pem")
-    target = root / "bundle-target.pem"
     try:
         link.symlink_to(target)
     except (OSError, NotImplementedError):
@@ -1417,7 +1419,19 @@ def test_render_secret_path_accepts_link_only_when_resolved_target_stays_inside_
         {"PGSSLROOTCERT": configured_path, runner.CA_FINGERPRINT_ENV: fingerprint}
     )
 
+    # Initial validation resolves the managed link for libpq, while retaining
+    # the approved logical path for the snapshot's second pinned read.
     assert Path(trust.rootcert) == target.resolve()
+    assert trust.source_path == configured_path
+
+    snapshot_trust, snapshot = runner._create_ca_snapshot(trust)
+    try:
+        assert snapshot is not None
+        assert snapshot.path.read_bytes() == target.read_bytes()
+        assert snapshot_trust.source_path == configured_path
+    finally:
+        if snapshot is not None:
+            snapshot.cleanup()
 
 
 def test_render_secret_path_rejects_symlink_escape(tmp_path, monkeypatch):

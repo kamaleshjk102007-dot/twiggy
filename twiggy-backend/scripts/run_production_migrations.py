@@ -1214,7 +1214,11 @@ def _read_pinned_ca_bundle(path_value: str, fingerprint_value: str | None) -> tu
 
 def _validate_ca_bundle(path_value: str, fingerprint_value: str | None) -> _TrustConfig:
     resolved, _bundle, fingerprint = _read_validated_ca_bundle(path_value, fingerprint_value)
-    return _TrustConfig("custom", str(resolved), fingerprint, str(resolved))
+    # Keep the configured path for subsequent pin rereads. Render's managed
+    # secret path must be resolved through its dedicated in-root validation
+    # again; storing the resolved target could send a nested target through the
+    # stricter generic no-symlink path branch on the next read.
+    return _TrustConfig("custom", str(resolved), fingerprint, path_value)
 
 
 def _windows_current_user_sid() -> str:
