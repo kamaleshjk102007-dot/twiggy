@@ -175,7 +175,7 @@ def test_production_startup_logs_safe_ca_diagnostics_before_validation(monkeypat
     monkeypatch.setattr(main, "validate_production_settings", lambda: events.append("validation"))
     monkeypatch.setattr(main, "_runtime_ca_snapshot_if_required", lambda: None)
     monkeypatch.setattr(main, "_order_simulator_should_start", lambda: False)
-    caplog.set_level("WARNING", logger="twiggy.main")
+    caplog.set_level("INFO", logger="twiggy.main")
 
     async def start_app():
         async with main.lifespan(main.app):
@@ -188,3 +188,5 @@ def test_production_startup_logs_safe_ca_diagnostics_before_validation(monkeypat
         "Production CA diagnostics file_exists=True readable=True regular_file=True "
         "sha256_match=False validation_category=CA_PIN_MISMATCH"
     ) in caplog.text
+    for phase in ("ca_diagnostic", "production_validation", "runtime_ca_snapshot", "mcp_session_manager"):
+        assert f"startup_phase={phase} status=complete duration_ms=" in caplog.text

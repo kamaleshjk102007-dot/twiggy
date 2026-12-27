@@ -1136,27 +1136,12 @@ def _extract_pem_certificates(bundle: bytes) -> list[bytes]:
 
 
 def _read_validated_ca_bundle(path_value: str, fingerprint_value: str | None) -> tuple[Path, bytes, str]:
-    try:
-        resolved = _resolve_ca_bundle_path(path_value)
-        if not resolved.is_file():
-            raise _CaConfigurationError("CA_PATH_INVALID", "Configured CA bundle is not a regular file")
-        bundle = resolved.read_bytes()
-    except _CaConfigurationError:
-        raise
-    except Exception:
-        raise _CaConfigurationError("CA_PATH_INVALID", "Configured CA bundle is missing or unreadable") from None
-    expected_fingerprint = (fingerprint_value or "").lower()
-    if not re.fullmatch(r"[0-9a-f]{64}", expected_fingerprint):
-        raise _CaConfigurationError(
-            "CA_PIN_INVALID", f"{CA_FINGERPRINT_ENV} must contain a 64-character SHA-256 fingerprint"
-        )
-    actual_fingerprint = hashlib.sha256(bundle).hexdigest()
-    if not hmac.compare_digest(actual_fingerprint, expected_fingerprint):
-        raise _CaConfigurationError("CA_PIN_MISMATCH", "Configured CA fingerprint does not match the bundle")
+    resolved, bundle, expected_fingerprint = _read_pinned_ca_bundle(path_value, fingerprint_value)
     # Parse every PEM certificate and require each configured trust anchor to
     # be a currently valid CA. TLS chain and hostname verification remain the
     # responsibility of libpq's verify-full mode.
     certs = _extract_pem_certificates(bundle)
+    validated_certificates: list[str] = []
     try:
         from datetime import datetime, timezone
 
@@ -1189,13 +1174,40 @@ def _read_validated_ca_bundle(path_value: str, fingerprint_value: str | None) ->
                 raise _CaConfigurationError(
                     "CA_CERT_POLICY_INVALID", "Configured CA bundle contains an invalid or non-CA certificate"
                 )
-            ssl.create_default_context().load_verify_locations(cadata=certificate.public_bytes(Encoding.PEM).decode("ascii"))
+            validated_certificates.append(certificate.public_bytes(Encoding.PEM).decode("ascii"))
+
+        # Creating a default context loads the system trust store. Do this once
+        # per bundle, then ask OpenSSL to parse the complete validated CA set.
+        context = ssl.create_default_context()
+        context.load_verify_locations(cadata="".join(validated_certificates))
     except _CaConfigurationError:
         raise
     except Exception:
         raise _CaConfigurationError(
             "CA_CERT_POLICY_INVALID", "Configured CA bundle contains an invalid or non-CA certificate"
         ) from None
+    return resolved, bundle, expected_fingerprint
+
+
+def _read_pinned_ca_bundle(path_value: str, fingerprint_value: str | None) -> tuple[Path, bytes, str]:
+    """Read the exact pinned bytes without repeating certificate parsing."""
+    try:
+        resolved = _resolve_ca_bundle_path(path_value)
+        if not resolved.is_file():
+            raise _CaConfigurationError("CA_PATH_INVALID", "Configured CA bundle is not a regular file")
+        bundle = resolved.read_bytes()
+    except _CaConfigurationError:
+        raise
+    except Exception:
+        raise _CaConfigurationError("CA_PATH_INVALID", "Configured CA bundle is missing or unreadable") from None
+    expected_fingerprint = (fingerprint_value or "").lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_fingerprint):
+        raise _CaConfigurationError(
+            "CA_PIN_INVALID", f"{CA_FINGERPRINT_ENV} must contain a 64-character SHA-256 fingerprint"
+        )
+    actual_fingerprint = hashlib.sha256(bundle).hexdigest()
+    if not hmac.compare_digest(actual_fingerprint, expected_fingerprint):
+        raise _CaConfigurationError("CA_PIN_MISMATCH", "Configured CA fingerprint does not match the bundle")
     return resolved, bundle, expected_fingerprint
 
 
@@ -1318,7 +1330,10 @@ def _create_ca_snapshot(source: _TrustConfig) -> tuple[_TrustConfig, _CaSnapshot
         return source, None
     if source.source_path is None or source.fingerprint is None:
         raise MigrationPreflightError("Custom CA snapshot configuration is incomplete")
-    _resolved, original_bytes, fingerprint = _read_validated_ca_bundle(source.source_path, source.fingerprint)
+    # The caller has just validated this source. Re-read and verify the pinned
+    # bytes before snapshotting so a file replacement is rejected without
+    # re-parsing the whole bundle a second time.
+    _resolved, original_bytes, fingerprint = _read_pinned_ca_bundle(source.source_path, source.fingerprint)
     directory = _create_private_snapshot_directory()
     snapshot_path = directory / "root-ca.pem"
     snapshot = _CaSnapshot(directory, snapshot_path, fingerprint)

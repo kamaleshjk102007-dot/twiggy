@@ -195,22 +195,23 @@ def production_ca_diagnostic(environment: Mapping[str, str] | None = None) -> di
         except (ValueError, TypeError):
             sha256_match = False
 
-    from scripts import run_production_migrations as migration_runner
-
-    try:
-        trust = migration_runner.validate_libpq_environment(active_environment)
-    except migration_runner._CaConfigurationError as exc:
-        category = (
-            exc.category
-            if exc.category in migration_runner._CA_CONFIGURATION_CATEGORIES
-            else "CA_CONFIGURATION_UNEXPECTED"
-        )
-    except migration_runner.MigrationPreflightError:
-        category = "CA_CONFIGURATION_UNEXPECTED"
-    except Exception:
-        category = "CA_CONFIGURATION_UNEXPECTED"
+    if not path_value or not file_exists or not regular_file or not file_readable:
+        category = "CA_PATH_INVALID"
+    elif len(pin_value) != 64:
+        category = "CA_PIN_INVALID"
     else:
-        category = "CA_VALIDATION_OK" if trust.mode == "custom" else "CA_SYSTEM_TRUST_NOT_ALLOWED"
+        try:
+            int(pin_value, 16)
+        except (ValueError, TypeError):
+            category = "CA_PIN_INVALID"
+        else:
+            if not sha256_match:
+                category = "CA_PIN_MISMATCH"
+            else:
+                # This startup log is intentionally a cheap diagnostic. The
+                # mandatory production validator below performs full PEM and
+                # certificate-policy validation before serving requests.
+                category = "CA_PIN_MATCHED_PENDING_VALIDATION"
 
     return {
         "file_exists": file_exists,

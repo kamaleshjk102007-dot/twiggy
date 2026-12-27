@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager, suppress
+from time import perf_counter
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,6 +20,21 @@ from app.workers.order_simulator import run_order_simulator
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("twiggy.main")
+_STARTUP_PHASES = frozenset({"ca_diagnostic", "production_validation", "runtime_ca_snapshot", "mcp_session_manager"})
+
+
+def _timed_startup_phase(phase: str, operation):
+    if phase not in _STARTUP_PHASES:
+        raise ValueError("Unknown startup phase")
+    started = perf_counter()
+    logger.info("startup_phase=%s status=started", phase)
+    try:
+        result = operation()
+    except BaseException:
+        logger.warning("startup_phase=%s status=failed duration_ms=%d", phase, int((perf_counter() - started) * 1000))
+        raise
+    logger.info("startup_phase=%s status=complete duration_ms=%d", phase, int((perf_counter() - started) * 1000))
+    return result
 
 
 def _order_simulator_should_start() -> bool:
@@ -53,21 +69,34 @@ def _log_production_ca_diagnostics() -> None:
 async def lifespan(app: FastAPI):
     from app.mcp.server import mcp
 
-    _log_production_ca_diagnostics()
-    validate_production_settings()
+    _timed_startup_phase("ca_diagnostic", _log_production_ca_diagnostics)
+    _timed_startup_phase("production_validation", validate_production_settings)
     simulator_task: asyncio.Task | None = None
-    runtime_ca_snapshot = _runtime_ca_snapshot_if_required()
+    runtime_ca_snapshot = _timed_startup_phase("runtime_ca_snapshot", _runtime_ca_snapshot_if_required)
     try:
-        async with mcp.session_manager.run():
-            if _order_simulator_should_start():
-                simulator_task = asyncio.create_task(run_order_simulator())
-            try:
-                yield
-            finally:
-                if simulator_task is not None:
-                    simulator_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await simulator_task
+        phase_started = perf_counter()
+        logger.info("startup_phase=mcp_session_manager status=started")
+        try:
+            async with mcp.session_manager.run():
+                logger.info(
+                    "startup_phase=mcp_session_manager status=complete duration_ms=%d",
+                    int((perf_counter() - phase_started) * 1000),
+                )
+                if _order_simulator_should_start():
+                    simulator_task = asyncio.create_task(run_order_simulator())
+                try:
+                    yield
+                finally:
+                    if simulator_task is not None:
+                        simulator_task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await simulator_task
+        except BaseException:
+            logger.warning(
+                "startup_phase=mcp_session_manager status=failed duration_ms=%d",
+                int((perf_counter() - phase_started) * 1000),
+            )
+            raise
     finally:
         if runtime_ca_snapshot is not None:
             runtime_ca_snapshot.close()

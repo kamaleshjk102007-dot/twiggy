@@ -113,7 +113,7 @@ def test_production_ca_diagnostic_reports_only_safe_fields_for_valid_bundle(tmp_
         "file_readable": True,
         "regular_file": True,
         "sha256_match": True,
-        "validation_category": "CA_VALIDATION_OK",
+        "validation_category": "CA_PIN_MATCHED_PENDING_VALIDATION",
     }
     assert str(path) not in repr(diagnostic)
     assert fingerprint not in repr(diagnostic)
@@ -135,7 +135,7 @@ def test_production_ca_diagnostic_resolves_render_secret_file_safely(tmp_path, m
         "file_readable": True,
         "regular_file": True,
         "sha256_match": True,
-        "validation_category": "CA_VALIDATION_OK",
+        "validation_category": "CA_PIN_MATCHED_PENDING_VALIDATION",
     }
     assert str(path) not in repr(diagnostic)
 
@@ -146,7 +146,7 @@ def test_production_ca_diagnostic_resolves_render_secret_file_safely(tmp_path, m
         ("missing", "CA_PATH_INVALID", False, False, False, False),
         ("directory", "CA_PATH_INVALID", True, False, False, False),
         ("pin_mismatch", "CA_PIN_MISMATCH", True, True, True, False),
-        ("invalid_pem", "CA_PEM_EMPTY", True, True, True, True),
+        ("invalid_pem", "CA_PIN_MATCHED_PENDING_VALIDATION", True, True, True, True),
     ],
 )
 def test_production_ca_diagnostic_distinguishes_safe_failure_category(
@@ -182,6 +182,21 @@ def test_production_ca_diagnostic_distinguishes_safe_failure_category(
         "validation_category": expected_category,
     }
     assert str(path) not in repr(diagnostic)
+
+
+def test_production_ca_diagnostic_does_not_repeat_certificate_validation(monkeypatch, tmp_path):
+    path = tmp_path / "ca-bundle.pem"
+    fingerprint = _ca_file(path)
+    monkeypatch.setattr(
+        runner,
+        "validate_libpq_environment",
+        lambda *_args, **_kwargs: pytest.fail("Diagnostic must not re-parse the CA bundle"),
+    )
+
+    diagnostic = config.production_ca_diagnostic(_ca_environment(path, fingerprint))
+
+    assert diagnostic["sha256_match"] is True
+    assert diagnostic["validation_category"] == "CA_PIN_MATCHED_PENDING_VALIDATION"
 
 
 def test_production_rejects_missing_ca_file_without_exposing_path(tmp_path):

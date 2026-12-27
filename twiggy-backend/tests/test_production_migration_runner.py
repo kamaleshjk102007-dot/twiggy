@@ -1491,6 +1491,54 @@ def test_custom_ca_rejects_pin_mismatch(tmp_path):
         runner.validate_libpq_environment({"PGSSLROOTCERT": str(path), runner.CA_FINGERPRINT_ENV: "0" * 64})
 
 
+def test_ca_bundle_uses_one_ssl_context_for_all_certificates(monkeypatch, tmp_path):
+    path = tmp_path / "multi-ca.pem"
+    _fingerprint, certificate = _ca_bundle(path)
+    contents = certificate.encode("ascii") * 3
+    path.write_bytes(contents)
+    fingerprint = hashlib.sha256(contents).hexdigest()
+    created_contexts = []
+    loaded_ca_sets = []
+
+    class ValidationContext:
+        def load_verify_locations(self, *, cadata):
+            loaded_ca_sets.append(cadata)
+
+    def create_context():
+        context = ValidationContext()
+        created_contexts.append(context)
+        return context
+
+    monkeypatch.setattr(runner.ssl, "create_default_context", create_context)
+
+    runner.validate_libpq_environment(
+        {"PGSSLROOTCERT": str(path), runner.CA_FINGERPRINT_ENV: fingerprint}
+    )
+
+    assert len(created_contexts) == 1
+    assert len(loaded_ca_sets) == 1
+    assert loaded_ca_sets[0].count("-----BEGIN CERTIFICATE-----") == 3
+
+
+def test_snapshot_rechecks_pinned_bytes_without_reparsing_validated_certificates(monkeypatch, tmp_path):
+    source_path = tmp_path / "original-ca.pem"
+    fingerprint, source_contents = _ca_bundle(source_path)
+    source = runner.validate_libpq_environment(
+        {"PGSSLROOTCERT": str(source_path), runner.CA_FINGERPRINT_ENV: fingerprint}
+    )
+    monkeypatch.setattr(
+        runner,
+        "_read_validated_ca_bundle",
+        lambda *_args, **_kwargs: pytest.fail("Snapshot must not repeat full certificate validation"),
+    )
+
+    _protected, snapshot = runner._create_ca_snapshot(source)
+
+    assert snapshot is not None
+    assert snapshot.path.read_bytes() == source_contents.encode("ascii")
+    snapshot.cleanup()
+
+
 def test_snapshot_creation_failure_fails_closed(monkeypatch, tmp_path):
     path = tmp_path / "root.pem"
     pin, _ = _ca_bundle(path)
