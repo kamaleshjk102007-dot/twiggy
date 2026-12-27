@@ -49,6 +49,14 @@ def _secure_cookie() -> bool:
     return urlparse(settings.logto_redirect_uri).scheme.lower() == "https"
 
 
+def _link_cookie_samesite() -> str:
+    # The browser starts linking from a different site (for example,
+    # localhost:3000 -> *.onrender.com). Cross-site fetches require None;
+    # Secure is enabled alongside it for HTTPS callbacks. Keep local HTTP
+    # development on Lax because browsers reject SameSite=None without Secure.
+    return "none" if _secure_cookie() else "lax"
+
+
 def _set_link_cookie(response: Response, name: str, value: str) -> None:
     response.set_cookie(
         name,
@@ -57,7 +65,7 @@ def _set_link_cookie(response: Response, name: str, value: str) -> None:
         path=_COOKIE_PATH,
         secure=_secure_cookie(),
         httponly=True,
-        samesite="lax",
+        samesite=_link_cookie_samesite(),
     )
 
 
@@ -67,8 +75,13 @@ def _clear_link_cookie(response: Response, name: str) -> None:
         path=_COOKIE_PATH,
         secure=_secure_cookie(),
         httponly=True,
-        samesite="lax",
+        samesite=_link_cookie_samesite(),
     )
+
+
+def _log_callback_rejection(category: str) -> None:
+    """Log only fixed callback failure categories; never include request data."""
+    logger.warning("Logto account-link callback rejected category=%s", category)
 
 
 def _require_browser_origin(request: Request) -> None:
@@ -213,9 +226,21 @@ def chatgpt_link_callback(
     state: str | None = None,
     error: str | None = None,
 ):
-    cookie = _cookie_pair(request.cookies.get(_START_COOKIE))
+    raw_cookie = request.cookies.get(_START_COOKIE)
+    if raw_cookie is None or raw_cookie == "":
+        _log_callback_rejection("MISSING_TRANSACTION_COOKIE")
+        return _frontend_result("failed")
 
-    if cookie is None or not state or len(state) > 256:
+    cookie = _cookie_pair(raw_cookie)
+    if cookie is None:
+        _log_callback_rejection("INVALID_COOKIE_FORMAT")
+        return _frontend_result("failed")
+
+    if not state:
+        _log_callback_rejection("MISSING_STATE")
+        return _frontend_result("failed")
+    if len(state) > 256:
+        _log_callback_rejection("INVALID_STATE_FORMAT")
         return _frontend_result("failed")
 
     transaction_id, cookie_secret = cookie
@@ -230,22 +255,30 @@ def chatgpt_link_callback(
             .with_for_update()
         ).scalar_one_or_none()
 
-        if (
-            tx is None
-            or tx.status != "pending"
-            or _expired(tx.expires_at)
-            or not hmac.compare_digest(
-                tx.state_hash,
-                logto_linking.hash_link_secret(state),
-            )
-            or not hmac.compare_digest(
-                tx.cookie_binding_hash,
-                logto_linking.hash_link_secret(cookie_secret),
-            )
+        if tx is None:
+            _log_callback_rejection("TRANSACTION_NOT_FOUND")
+            return _frontend_result("failed")
+        if tx.status != "pending":
+            _log_callback_rejection("TRANSACTION_NOT_PENDING")
+            return _frontend_result("failed")
+        if _expired(tx.expires_at):
+            _log_callback_rejection("TRANSACTION_EXPIRED")
+            return _frontend_result("failed")
+        if not hmac.compare_digest(
+            tx.state_hash,
+            logto_linking.hash_link_secret(state),
         ):
+            _log_callback_rejection("STATE_HASH_MISMATCH")
+            return _frontend_result("failed")
+        if not hmac.compare_digest(
+            tx.cookie_binding_hash,
+            logto_linking.hash_link_secret(cookie_secret),
+        ):
+            _log_callback_rejection("COOKIE_BINDING_MISMATCH")
             return _frontend_result("failed")
 
-        if error or not code or len(code) > 4096:
+        if error:
+            _log_callback_rejection("OAUTH_PROVIDER_ERROR")
             tx.status = "failed"
             tx.code_verifier_ciphertext = ""
             db.commit()
@@ -253,6 +286,20 @@ def chatgpt_link_callback(
             return _frontend_result(
                 "cancelled" if error == "access_denied" else "failed"
             )
+
+        if not code:
+            _log_callback_rejection("MISSING_AUTHORIZATION_CODE")
+            tx.status = "failed"
+            tx.code_verifier_ciphertext = ""
+            db.commit()
+            return _frontend_result("failed")
+
+        if len(code) > 4096:
+            _log_callback_rejection("INVALID_AUTHORIZATION_CODE")
+            tx.status = "failed"
+            tx.code_verifier_ciphertext = ""
+            db.commit()
+            return _frontend_result("failed")
 
         try:
             code_verifier = logto_linking.decrypt_code_verifier(

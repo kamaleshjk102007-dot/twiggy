@@ -6,11 +6,13 @@ import hashlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
+from http.cookies import SimpleCookie
 
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
 from jwt.exceptions import PyJWKClientError
 from pydantic import SecretStr
@@ -138,6 +140,13 @@ def client(monkeypatch):
     app = FastAPI()
     register_exception_handlers(app)
     app.include_router(account_connections.router)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.allowed_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     app.dependency_overrides[get_current_user] = override_user
     app.dependency_overrides[get_db] = override_db
     test_client = TestClient(app, follow_redirects=False)
@@ -220,7 +229,59 @@ def test_successful_account_linking(client, linking_env, monkeypatch):
     assert api.get("/api/auth/connections").json()["chatgpt"]["connected"] is True
 
 
-def test_invalid_state_never_exchanges_or_links(client, linking_env, monkeypatch):
+def test_start_cookie_has_secure_cross_site_attributes_for_https_callback(
+    client, linking_env, monkeypatch
+):
+    monkeypatch.setattr(
+        settings,
+        "logto_redirect_uri",
+        "https://twiggy-backend.example.test/api/auth/connections/chatgpt/callback",
+    )
+    response = client["client"].post(
+        "/api/auth/connections/chatgpt/start", headers={"Origin": _ORIGIN}
+    )
+
+    assert response.status_code == 200
+    cookie = SimpleCookie()
+    cookie.load(response.headers["set-cookie"])
+    morsel = cookie["twiggy_logto_link"]
+    assert morsel.value
+    assert morsel["path"] == "/api/auth/connections/chatgpt"
+    assert morsel["max-age"] == "600"
+    assert morsel["secure"]
+    assert morsel["httponly"]
+    assert morsel["samesite"].lower() == "none"
+
+
+def test_start_cookie_stays_lax_for_local_http_callback(client, linking_env):
+    response = client["client"].post(
+        "/api/auth/connections/chatgpt/start", headers={"Origin": _ORIGIN}
+    )
+
+    assert response.status_code == 200
+    cookie = SimpleCookie()
+    cookie.load(response.headers["set-cookie"])
+    morsel = cookie["twiggy_logto_link"]
+    assert not morsel["secure"]
+    assert morsel["httponly"]
+    assert morsel["samesite"].lower() == "lax"
+
+
+def test_account_link_cors_allows_configured_frontend_with_credentials(client):
+    response = client["client"].options(
+        "/api/auth/connections/chatgpt/start",
+        headers={
+            "Origin": _ORIGIN,
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == _ORIGIN
+    assert response.headers["access-control-allow-credentials"] == "true"
+
+
+def test_invalid_state_never_exchanges_or_links(client, linking_env, monkeypatch, caplog):
     api = client["client"]
     state, _nonce = start_flow(api)
     exchanged = []
@@ -228,8 +289,134 @@ def test_invalid_state_never_exchanges_or_links(client, linking_env, monkeypatch
     response = callback(api, f"{state}-wrong")
     assert response.status_code == 303
     assert "chatgpt_link=failed" in response.headers["location"]
+    assert "category=STATE_HASH_MISMATCH" in caplog.text
+    assert state not in caplog.text
     assert not exchanged
     assert api.get("/api/auth/connections").json()["chatgpt"]["connected"] is False
+
+
+@pytest.mark.parametrize("cookie_header", [None, "twiggy_logto_link="])
+def test_missing_or_empty_transaction_cookie_fails_with_safe_category(
+    client, linking_env, caplog, cookie_header
+):
+    api = client["client"]
+    state, _nonce = start_flow(api)
+    api.cookies.clear()
+    headers = {"Cookie": cookie_header} if cookie_header is not None else {}
+
+    response = api.get(
+        "/api/auth/connections/chatgpt/callback",
+        params={"code": "must-not-be-logged", "state": state},
+        headers=headers,
+    )
+
+    assert response.status_code == 303
+    assert "chatgpt_link=failed" in response.headers["location"]
+    assert "category=MISSING_TRANSACTION_COOKIE" in caplog.text
+    assert "must-not-be-logged" not in caplog.text
+    assert state not in caplog.text
+
+
+def test_invalid_transaction_cookie_format_fails_safely(client, linking_env, caplog):
+    state, _nonce = start_flow(client["client"])
+    client["client"].cookies.clear()
+    response = client["client"].get(
+        "/api/auth/connections/chatgpt/callback",
+        params={"state": state},
+        headers={"Cookie": "twiggy_logto_link=malformed"},
+    )
+
+    assert response.status_code == 303
+    assert "category=INVALID_COOKIE_FORMAT" in caplog.text
+    assert "malformed" not in caplog.text
+
+
+def test_missing_state_fails_safely(client, linking_env, caplog):
+    api = client["client"]
+    start_flow(api)
+    response = api.get("/api/auth/connections/chatgpt/callback")
+
+    assert response.status_code == 303
+    assert "category=MISSING_STATE" in caplog.text
+
+
+def test_unknown_transaction_fails_safely(client, linking_env, caplog):
+    api = client["client"]
+    state, _nonce = start_flow(api)
+    raw_cookie = api.cookies.get("twiggy_logto_link")
+    assert raw_cookie
+    _transaction_id, cookie_secret = raw_cookie.split(".", 1)
+    api.cookies.clear()
+    response = api.get(
+        "/api/auth/connections/chatgpt/callback",
+        params={"state": state},
+        headers={"Cookie": f"twiggy_logto_link={uuid4()}.{cookie_secret}"},
+    )
+
+    assert response.status_code == 303
+    assert "category=TRANSACTION_NOT_FOUND" in caplog.text
+    assert cookie_secret not in caplog.text
+    assert state not in caplog.text
+
+
+def test_expired_transaction_fails_safely(client, linking_env, caplog):
+    api = client["client"]
+    state, _nonce = start_flow(api)
+    with client["factory"].begin() as db:
+        tx = db.execute(select(OAuthLinkTransaction)).scalar_one()
+        tx.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+
+    response = callback(api, state)
+
+    assert response.status_code == 303
+    assert "category=TRANSACTION_EXPIRED" in caplog.text
+    assert state not in caplog.text
+
+
+def test_cookie_binding_mismatch_fails_safely(client, linking_env, caplog):
+    api = client["client"]
+    state, _nonce = start_flow(api)
+    raw_cookie = api.cookies.get("twiggy_logto_link")
+    assert raw_cookie
+    transaction_id, _cookie_secret = raw_cookie.split(".", 1)
+    replacement_secret = "x" * 43
+    api.cookies.clear()
+
+    response = api.get(
+        "/api/auth/connections/chatgpt/callback",
+        params={"state": state},
+        headers={
+            "Cookie": f"twiggy_logto_link={transaction_id}.{replacement_secret}"
+        },
+    )
+
+    assert response.status_code == 303
+    assert "category=COOKIE_BINDING_MISMATCH" in caplog.text
+    assert replacement_secret not in caplog.text
+    assert state not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_category"),
+    [
+        ({"error": "access_denied"}, "OAUTH_PROVIDER_ERROR"),
+        ({}, "MISSING_AUTHORIZATION_CODE"),
+    ],
+)
+def test_provider_error_and_missing_code_are_logged_safely(
+    client, linking_env, caplog, query, expected_category
+):
+    api = client["client"]
+    state, _nonce = start_flow(api)
+    response = api.get(
+        "/api/auth/connections/chatgpt/callback",
+        params={"state": state, **query},
+    )
+
+    assert response.status_code == 303
+    assert f"category={expected_category}" in caplog.text
+    assert "access_denied" not in caplog.text
+    assert state not in caplog.text
 
 
 @pytest.mark.parametrize("failure", ["nonce", "signature", "issuer", "audience", "expired", "algorithm", "none", "kid"])
