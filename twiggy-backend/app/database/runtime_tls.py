@@ -139,7 +139,10 @@ def install_runtime_ca_snapshot(
 
         source = _run_stage("SOURCE_REVALIDATION", validate_source)
 
-        protected, snapshot = _create_ca_snapshot(source, stage_runner=_run_stage)
+        protected, snapshot = _run_stage(
+            "SNAPSHOT_CREATE_WRITE",
+            lambda: _create_ca_snapshot(source, stage_runner=_run_stage),
+        )
 
         def verify_snapshot_setup():
             if snapshot is None or protected.mode != "custom":
@@ -156,7 +159,10 @@ def install_runtime_ca_snapshot(
         _run_stage("ENGINE_LISTENER", lambda: event.listen(engine, "do_connect", listener))
         listener_installed = True
         _run_stage("SNAPSHOT_VERIFY", snapshot.verify)
-        return RuntimeCaSnapshot(engine, snapshot, listener)
+        return _run_stage(
+            "SNAPSHOT_VERIFY",
+            lambda: RuntimeCaSnapshot(engine, snapshot, listener),
+        )
     except BaseException as error:
         if listener_installed and listener is not None:
             try:
@@ -170,4 +176,8 @@ def install_runtime_ca_snapshot(
                 pass
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             raise
+        logger.warning(
+            "runtime_ca_snapshot stage=SNAPSHOT_CREATE_WRITE status=failed error_category=%s",
+            _safe_error_category(error),
+        )
         raise RuntimeError("Production CA snapshot setup failed") from None
