@@ -9,7 +9,20 @@ from typing import Any
 
 import jwt
 from jwt import PyJWKClient
-from jwt.exceptions import PyJWKClientError, PyJWTError
+from jwt.exceptions import (
+    DecodeError,
+    ExpiredSignatureError,
+    ImmatureSignatureError,
+    InvalidAlgorithmError,
+    InvalidAudienceError,
+    InvalidIssuedAtError,
+    InvalidIssuerError,
+    InvalidSignatureError,
+    MissingRequiredClaimError,
+    PyJWKClientConnectionError,
+    PyJWKClientError,
+    PyJWTError,
+)
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -38,11 +51,21 @@ MCP_TOOL_SCOPES: dict[str, str] = {
 
 
 class MCPAuthenticationError(Exception):
-    def __init__(self, code: str, message: str, status_code: int = 401):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status_code: int = 401,
+        *,
+        diagnostic_reason: str = "AUTHENTICATION_REJECTED",
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
+        # This value is always a fixed internal category. Never put token data,
+        # claim values, or exception text here.
+        self.diagnostic_reason = diagnostic_reason
 
 
 @dataclass(frozen=True)
@@ -84,10 +107,12 @@ def _get_logto_signing_key(
         if (
             not isinstance(algorithm, str)
             or algorithm not in allowed_algorithms
-            or not isinstance(kid, str)
-            or not kid
         ):
-            raise MCPAuthenticationError(error_code, error_message)
+            raise MCPAuthenticationError(
+                error_code, error_message, diagnostic_reason="TOKEN_ALGORITHM_REJECTED"
+            )
+        if not isinstance(kid, str) or not kid:
+            raise MCPAuthenticationError(error_code, error_message, diagnostic_reason="TOKEN_KID_MISSING")
 
         signing_jwk = _jwks_client(
             settings.logto_jwks_uri,
@@ -113,18 +138,31 @@ def _get_logto_signing_key(
             # Keep this branch fail-closed if a future allowlist is expanded.
             compatible_key = False
         if not compatible_key:
-            raise MCPAuthenticationError(error_code, error_message)
+            raise MCPAuthenticationError(
+                error_code, error_message, diagnostic_reason="JWKS_KEY_PROFILE_MISMATCH"
+            )
         return key
     except MCPAuthenticationError:
         raise
-    except (PyJWKClientError, PyJWTError, ValueError, TypeError, AttributeError) as exc:
-        raise MCPAuthenticationError(error_code, error_message) from exc
+    except PyJWKClientConnectionError as exc:
+        raise MCPAuthenticationError(
+            error_code, error_message, diagnostic_reason="JWKS_UNAVAILABLE"
+        ) from exc
+    except PyJWKClientError as exc:
+        raise MCPAuthenticationError(
+            error_code, error_message, diagnostic_reason="JWKS_KEY_NOT_FOUND"
+        ) from exc
+    except (PyJWTError, ValueError, TypeError, AttributeError) as exc:
+        reason = "TOKEN_MALFORMED" if isinstance(exc, DecodeError) else "TOKEN_HEADER_INVALID"
+        raise MCPAuthenticationError(error_code, error_message, diagnostic_reason=reason) from exc
 
 
 def validate_logto_access_token(token: str) -> LogtoPrincipal:
     """Validate a Logto API access token without trusting unverified claims."""
     if not token or len(token) > 16_384:
-        raise MCPAuthenticationError("TOKEN_INVALID", "The access token is invalid.")
+        raise MCPAuthenticationError(
+            "TOKEN_INVALID", "The access token is invalid.", diagnostic_reason="TOKEN_SIZE_INVALID"
+        )
     try:
         key = _get_logto_signing_key(
             token,
@@ -142,16 +180,55 @@ def validate_logto_access_token(token: str) -> LogtoPrincipal:
         )
     except MCPAuthenticationError:
         raise
-    except (PyJWKClientError, PyJWTError, ValueError, TypeError) as exc:
-        raise MCPAuthenticationError("TOKEN_INVALID", "The access token is invalid or expired.") from exc
+    except PyJWKClientConnectionError as exc:
+        raise MCPAuthenticationError(
+            "TOKEN_INVALID", "The access token is invalid or expired.", diagnostic_reason="JWKS_UNAVAILABLE"
+        ) from exc
+    except PyJWKClientError as exc:
+        raise MCPAuthenticationError(
+            "TOKEN_INVALID", "The access token is invalid or expired.", diagnostic_reason="JWKS_KEY_NOT_FOUND"
+        ) from exc
+    except PyJWTError as exc:
+        if isinstance(exc, InvalidSignatureError):
+            reason = "TOKEN_SIGNATURE_INVALID"
+        elif isinstance(exc, InvalidIssuerError):
+            reason = "TOKEN_ISSUER_MISMATCH"
+        elif isinstance(exc, InvalidAudienceError):
+            reason = "TOKEN_AUDIENCE_MISMATCH"
+        elif isinstance(exc, ExpiredSignatureError):
+            reason = "TOKEN_EXPIRED"
+        elif isinstance(exc, ImmatureSignatureError):
+            reason = "TOKEN_NOT_YET_VALID"
+        elif isinstance(exc, InvalidIssuedAtError):
+            reason = "TOKEN_ISSUED_AT_INVALID"
+        elif isinstance(exc, MissingRequiredClaimError):
+            reason = "TOKEN_REQUIRED_CLAIM_MISSING"
+        elif isinstance(exc, InvalidAlgorithmError):
+            reason = "TOKEN_ALGORITHM_REJECTED"
+        elif isinstance(exc, DecodeError):
+            reason = "TOKEN_MALFORMED"
+        else:
+            reason = "TOKEN_CLAIMS_INVALID"
+        raise MCPAuthenticationError(
+            "TOKEN_INVALID", "The access token is invalid or expired.", diagnostic_reason=reason
+        ) from exc
+    except (ValueError, TypeError) as exc:
+        raise MCPAuthenticationError(
+            "TOKEN_INVALID", "The access token is invalid or expired.", diagnostic_reason="TOKEN_CLAIMS_INVALID"
+        ) from exc
 
     subject = claims.get("sub")
     raw_scope = claims.get("scope")
     if not isinstance(subject, str) or not subject or not isinstance(raw_scope, str):
-        raise MCPAuthenticationError("TOKEN_INVALID", "The token is not a Logto API access token.")
+        reason = "TOKEN_SUBJECT_INVALID" if not isinstance(subject, str) or not subject else "TOKEN_SCOPE_MISSING"
+        raise MCPAuthenticationError(
+            "TOKEN_INVALID", "The token is not a Logto API access token.", diagnostic_reason=reason
+        )
     scopes = frozenset(scope for scope in raw_scope.split() if scope)
     if not scopes:
-        raise MCPAuthenticationError("TOKEN_INVALID", "The token has no API permissions.")
+        raise MCPAuthenticationError(
+            "TOKEN_INVALID", "The token has no API permissions.", diagnostic_reason="TOKEN_SCOPE_MISSING"
+        )
     return LogtoPrincipal(issuer=settings.logto_issuer, subject=subject, scopes=scopes, claims=claims)
 
 
@@ -216,10 +293,13 @@ def resolve_active_twiggy_user(db: Session, principal: LogtoPrincipal) -> User:
             "IDENTITY_NOT_LINKED",
             "This Logto account is not linked to a Twiggy user.",
             status_code=403,
+            diagnostic_reason="IDENTITY_NOT_LINKED",
         )
     user = db.get(User, identity.user_id)
     if user is None or not user.is_active:
-        raise MCPAuthenticationError("USER_DISABLED", "This Twiggy account is not active.", status_code=403)
+        raise MCPAuthenticationError(
+            "USER_DISABLED", "This Twiggy account is not active.", status_code=403, diagnostic_reason="USER_DISABLED"
+        )
     return user
 
 

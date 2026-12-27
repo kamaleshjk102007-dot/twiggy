@@ -43,6 +43,41 @@ from app.services import auth_service
 
 logger = logging.getLogger("twiggy.mcp")
 
+_AUTH_DIAGNOSTIC_REASONS = frozenset(
+    {
+        "AUTHENTICATION_REJECTED",
+        "BEARER_MISSING",
+        "LOCAL_TOKEN_INVALID",
+        "TOKEN_SIZE_INVALID",
+        "TOKEN_MALFORMED",
+        "TOKEN_HEADER_INVALID",
+        "TOKEN_ALGORITHM_REJECTED",
+        "TOKEN_KID_MISSING",
+        "JWKS_UNAVAILABLE",
+        "JWKS_KEY_NOT_FOUND",
+        "JWKS_KEY_PROFILE_MISMATCH",
+        "TOKEN_SIGNATURE_INVALID",
+        "TOKEN_ISSUER_MISMATCH",
+        "TOKEN_AUDIENCE_MISMATCH",
+        "TOKEN_EXPIRED",
+        "TOKEN_NOT_YET_VALID",
+        "TOKEN_ISSUED_AT_INVALID",
+        "TOKEN_REQUIRED_CLAIM_MISSING",
+        "TOKEN_CLAIMS_INVALID",
+        "TOKEN_SUBJECT_INVALID",
+        "TOKEN_SCOPE_MISSING",
+        "IDENTITY_NOT_LINKED",
+        "USER_DISABLED",
+        "SCOPE_INSUFFICIENT",
+    }
+)
+
+
+def _log_auth_rejection(reason: str) -> None:
+    """Log only a fixed category; never log credentials, claims, or exceptions."""
+    category = reason if reason in _AUTH_DIAGNOSTIC_REASONS else "AUTHENTICATION_REJECTED"
+    logger.info("MCP authentication rejected reason=%s", category)
+
 
 def _rate_check(key: str, limit: int) -> None:
     if limit > 0:
@@ -166,6 +201,7 @@ def _run(name: str, arguments: dict) -> dict[str, Any] | CallToolResult:
         raise ToolError("UNAUTHORIZED: Sign in to continue.")
     required_scope = MCP_TOOL_SCOPES[name]
     if settings.mcp_auth_mode.lower() == "logto" and required_scope not in current_mcp_scopes.get():
+        _log_auth_rejection("SCOPE_INSUFFICIENT")
         return _authentication_tool_error(required_scope)
     with session_scope() as db:
         user = auth_service.load_user(db, user_id)
@@ -444,7 +480,9 @@ class McpAuthMiddleware:
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
         user_id: str | None = None
         scopes: frozenset[str] = frozenset()
-        auth_error = MCPAuthenticationError("UNAUTHORIZED", "Sign in to continue.")
+        auth_error = MCPAuthenticationError(
+            "UNAUTHORIZED", "Sign in to continue.", diagnostic_reason="BEARER_MISSING"
+        )
         mode = settings.mcp_auth_mode.lower()
         if token and mode == "logto":
             try:
@@ -462,8 +500,14 @@ class McpAuthMiddleware:
                     user_id = user.id
                     # Local tokens are accepted only in non-production/test mode.
                     scopes = frozenset(MCP_TOOL_SCOPES.values())
+                else:
+                    auth_error = MCPAuthenticationError(
+                        "UNAUTHORIZED", "Sign in to continue.", diagnostic_reason="LOCAL_TOKEN_INVALID"
+                    )
 
         if mode == "logto":
+            if not user_id:
+                _log_auth_rejection(auth_error.diagnostic_reason)
             # Keep discovery/listing protected by an HTTP challenge, while a
             # tools/call request reaches the handler and gets an MCP result
             # with ChatGPT's required mcp/www_authenticate metadata.
@@ -507,6 +551,7 @@ class McpAuthMiddleware:
             return
 
         if not user_id:
+            _log_auth_rejection(auth_error.diagnostic_reason)
             body = json.dumps({"detail": auth_error.message, "code": auth_error.code}).encode("utf-8")
             challenge = f'Bearer resource_metadata="{_resource_metadata_url()}"'
             if token:

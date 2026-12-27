@@ -8,7 +8,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric import rsa
-from jwt.exceptions import PyJWKClientError
+from jwt.exceptions import PyJWKClientConnectionError, PyJWKClientError
 
 from app.core.config import settings
 from app.database.session import session_scope
@@ -72,6 +72,8 @@ def logto_tokens(monkeypatch):
         scopes="restaurants:read",
         expires_delta=timedelta(minutes=5),
         not_before=None,
+        issued_at=None,
+        omit_claims=(),
         key=None,
         algorithm="RS256",
         kid=None,
@@ -81,12 +83,14 @@ def logto_tokens(monkeypatch):
             "iss": issuer or settings.logto_issuer,
             "sub": subject,
             "aud": audience or settings.mcp_oauth_resource,
-            "iat": int(now.timestamp()),
+            "iat": int(now.timestamp()) if issued_at is None else issued_at,
             "exp": int((now + expires_delta).timestamp()),
             "scope": scopes,
         }
         if not_before is not None:
             payload["nbf"] = int(not_before.timestamp())
+        for claim in omit_claims:
+            payload.pop(claim, None)
         if kid is None:
             kid = "mock-ec-key" if algorithm == "ES384" else "mock-rsa-key"
         if key is None:
@@ -130,6 +134,63 @@ def test_logto_es384_access_token_is_accepted_with_matching_jwks_profile(logto_t
     assert principal.subject == "logto-user-1"
     assert principal.issuer == settings.logto_issuer
     assert principal.scopes == frozenset({"restaurants:read"})
+
+
+@pytest.mark.parametrize(
+    ("token_factory", "expected_reason"),
+    [
+        (lambda mint: "not-a-jwt", "TOKEN_MALFORMED"),
+        (
+            lambda mint: mint(algorithm="HS256", key="synthetic-hmac-key-never-accepted-by-this-validator"),
+            "TOKEN_ALGORITHM_REJECTED",
+        ),
+        (lambda mint: mint(kid=""), "TOKEN_KID_MISSING"),
+        (lambda mint: mint(kid="unknown-test-key"), "JWKS_KEY_NOT_FOUND"),
+        (lambda mint: mint(algorithm="ES384", kid="wrong-profile-key"), "JWKS_KEY_PROFILE_MISMATCH"),
+        (
+            lambda mint: mint(key=rsa.generate_private_key(public_exponent=65537, key_size=2048)),
+            "TOKEN_SIGNATURE_INVALID",
+        ),
+        (lambda mint: mint(issuer="https://wrong-issuer.example/oidc"), "TOKEN_ISSUER_MISMATCH"),
+        (lambda mint: mint(audience="https://wrong-resource.example/mcp"), "TOKEN_AUDIENCE_MISMATCH"),
+        (lambda mint: mint(expires_delta=timedelta(seconds=-1)), "TOKEN_EXPIRED"),
+        (lambda mint: mint(omit_claims=("exp",)), "TOKEN_REQUIRED_CLAIM_MISSING"),
+        (lambda mint: mint(issued_at="invalid"), "TOKEN_ISSUED_AT_INVALID"),
+        (
+            lambda mint: mint(not_before=datetime.now(timezone.utc) + timedelta(minutes=2)),
+            "TOKEN_NOT_YET_VALID",
+        ),
+        (lambda mint: mint(scopes=""), "TOKEN_SCOPE_MISSING"),
+        (lambda mint: mint(scopes=None), "TOKEN_SCOPE_MISSING"),
+        (lambda mint: mint(subject=""), "TOKEN_SUBJECT_INVALID"),
+    ],
+)
+def test_logto_access_token_rejection_has_fixed_diagnostic_reason(logto_tokens, token_factory, expected_reason):
+    with pytest.raises(oauth.MCPAuthenticationError) as caught:
+        validate_logto_access_token(token_factory(logto_tokens))
+
+    assert caught.value.diagnostic_reason == expected_reason
+    assert caught.value.code == "TOKEN_INVALID"
+
+
+def test_logto_jwks_connection_failure_has_safe_diagnostic_reason(monkeypatch, logto_tokens):
+    class UnavailableJwks:
+        def get_signing_key_from_jwt(self, _token):
+            raise PyJWKClientConnectionError("synthetic connection details must not be logged")
+
+    monkeypatch.setattr(oauth, "_jwks_client", lambda *_args: UnavailableJwks())
+    with pytest.raises(oauth.MCPAuthenticationError) as caught:
+        validate_logto_access_token(logto_tokens())
+
+    assert caught.value.diagnostic_reason == "JWKS_UNAVAILABLE"
+    assert "synthetic connection details" not in caught.value.diagnostic_reason
+
+
+def test_logto_access_token_size_rejection_has_fixed_diagnostic_reason():
+    with pytest.raises(oauth.MCPAuthenticationError) as caught:
+        validate_logto_access_token("x" * 16_385)
+
+    assert caught.value.diagnostic_reason == "TOKEN_SIZE_INVALID"
 
 
 def test_logto_jwks_client_is_cached(monkeypatch):
