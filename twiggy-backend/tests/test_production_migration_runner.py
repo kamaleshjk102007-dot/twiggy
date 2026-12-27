@@ -1383,6 +1383,107 @@ def test_custom_ca_rejects_symlink(tmp_path):
         runner.validate_libpq_environment({"PGSSLROOTCERT": str(link), runner.CA_FINGERPRINT_ENV: fingerprint})
 
 
+def _render_secret_fixture(tmp_path, monkeypatch, filename="mozilla-cacert.pem"):
+    root = tmp_path / "render-secrets"
+    root.mkdir()
+    monkeypatch.setattr(runner, "_RENDER_SECRETS_ROOT", root)
+    path = root / filename
+    fingerprint, _ = _ca_bundle(path)
+    return root, path, f"/etc/secrets/{filename}", fingerprint
+
+
+def test_render_secret_file_path_is_allowed_and_still_pinned(tmp_path, monkeypatch):
+    _root, path, configured_path, fingerprint = _render_secret_fixture(tmp_path, monkeypatch)
+
+    trust = runner.validate_libpq_environment(
+        {"PGSSLROOTCERT": configured_path, runner.CA_FINGERPRINT_ENV: fingerprint}
+    )
+
+    assert trust.mode == "custom"
+    assert Path(trust.rootcert) == path.resolve()
+
+
+def test_render_secret_path_accepts_link_only_when_resolved_target_stays_inside_root(tmp_path, monkeypatch):
+    root, target, configured_path, fingerprint = _render_secret_fixture(tmp_path, monkeypatch)
+    link = root / "mozilla-cacert.pem"
+    target.rename(root / "bundle-target.pem")
+    target = root / "bundle-target.pem"
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is unavailable")
+
+    trust = runner.validate_libpq_environment(
+        {"PGSSLROOTCERT": configured_path, runner.CA_FINGERPRINT_ENV: fingerprint}
+    )
+
+    assert Path(trust.rootcert) == target.resolve()
+
+
+def test_render_secret_path_rejects_symlink_escape(tmp_path, monkeypatch):
+    root = tmp_path / "render-secrets"
+    root.mkdir()
+    monkeypatch.setattr(runner, "_RENDER_SECRETS_ROOT", root)
+    outside = tmp_path / "outside.pem"
+    fingerprint, _ = _ca_bundle(outside)
+    link = root / "mozilla-cacert.pem"
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is unavailable")
+
+    with pytest.raises(runner._CaConfigurationError) as error:
+        runner.validate_libpq_environment(
+            {"PGSSLROOTCERT": "/etc/secrets/mozilla-cacert.pem", runner.CA_FINGERPRINT_ENV: fingerprint}
+        )
+    assert error.value.category == "CA_PATH_INVALID"
+
+
+def test_render_secret_path_rejects_missing_and_nested_paths(tmp_path, monkeypatch):
+    root = tmp_path / "render-secrets"
+    root.mkdir()
+    monkeypatch.setattr(runner, "_RENDER_SECRETS_ROOT", root)
+    pin = "a" * 64
+
+    for configured_path in (
+        "/etc/secrets/missing.pem",
+        "/etc/secrets/nested/mozilla-cacert.pem",
+        "/etc/secrets/../outside.pem",
+    ):
+        with pytest.raises(runner.MigrationPreflightError):
+            runner.validate_libpq_environment(
+                {"PGSSLROOTCERT": configured_path, runner.CA_FINGERPRINT_ENV: pin}
+            )
+
+
+def test_render_secret_path_rejects_unreadable_file(tmp_path, monkeypatch):
+    _root, path, configured_path, fingerprint = _render_secret_fixture(tmp_path, monkeypatch)
+    original_read_bytes = Path.read_bytes
+
+    def denied(candidate):
+        if candidate == path.resolve():
+            raise PermissionError("sensitive path marker")
+        return original_read_bytes(candidate)
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    with pytest.raises(runner._CaConfigurationError) as error:
+        runner.validate_libpq_environment(
+            {"PGSSLROOTCERT": configured_path, runner.CA_FINGERPRINT_ENV: fingerprint}
+        )
+    assert error.value.category == "CA_PATH_INVALID"
+    assert "sensitive path marker" not in str(error.value)
+
+
+def test_render_secret_path_rejects_pin_mismatch(tmp_path, monkeypatch):
+    _root, _path, configured_path, _fingerprint = _render_secret_fixture(tmp_path, monkeypatch)
+
+    with pytest.raises(runner._CaConfigurationError) as error:
+        runner.validate_libpq_environment(
+            {"PGSSLROOTCERT": configured_path, runner.CA_FINGERPRINT_ENV: "0" * 64}
+        )
+    assert error.value.category == "CA_PIN_MISMATCH"
+
+
 def test_custom_ca_rejects_pin_mismatch(tmp_path):
     path = tmp_path / "root.pem"
     _ca_bundle(path)

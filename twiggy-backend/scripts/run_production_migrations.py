@@ -36,6 +36,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import timezone
 from pathlib import Path
+from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Mapping, Sequence
 from urllib.parse import urlsplit
@@ -64,6 +65,8 @@ EXPECTED_APPLICATION_TABLES = frozenset(
 )
 ALLOWED_QUERY = "sslmode=verify-full"
 CA_FINGERPRINT_ENV = "TWIGGY_PGSSLROOTCERT_SHA256"
+_RENDER_SECRET_PREFIX = "/etc/secrets/"
+_RENDER_SECRETS_ROOT = Path("/etc/secrets")
 _CONTEXT_SEAL = object()
 _SAFE_SQLSTATES = frozenset(
     {
@@ -328,6 +331,61 @@ def _reject_link_components(path: Path) -> None:
             raise MigrationPreflightError("Configured CA bundle is not accessible") from None
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & reparse_flag:
             raise MigrationPreflightError("Symlinked CA bundle paths are not allowed")
+
+
+def _render_secret_filename(path_value: str) -> str | None:
+    """Recognize only Render's documented, one-level secret-file path."""
+    if not isinstance(path_value, str) or not path_value.startswith(_RENDER_SECRET_PREFIX):
+        return None
+    parsed = PurePosixPath(path_value)
+    if parsed.as_posix() != path_value or len(parsed.parts) != 4:
+        return None
+    if parsed.parts[:3] != ("/", "etc", "secrets"):
+        return None
+    filename = parsed.parts[3]
+    if filename in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}", filename):
+        return None
+    return filename
+
+
+def _resolve_ca_bundle_path(path_value: str) -> Path:
+    """Resolve a CA file, allowing only Render's in-root secret-file links.
+
+    Ordinary configured paths retain the existing no-symlink rule. The single
+    Render path form `/etc/secrets/<filename>` may resolve through a managed
+    link only when its strict resolution remains inside `/etc/secrets`.
+    """
+    render_filename = _render_secret_filename(path_value)
+    if render_filename is not None:
+        try:
+            root = _RENDER_SECRETS_ROOT
+            _reject_link_components(root)
+            resolved_root = root.resolve(strict=True)
+            if not resolved_root.is_dir():
+                raise OSError
+            resolved = (root / render_filename).resolve(strict=True)
+            resolved.relative_to(resolved_root)
+            return resolved
+        except Exception:
+            raise _CaConfigurationError("CA_PATH_INVALID", "Configured Render CA secret is not accessible") from None
+    if isinstance(path_value, str) and (
+        path_value == "/etc/secrets" or path_value.startswith(_RENDER_SECRET_PREFIX)
+    ):
+        raise _CaConfigurationError("CA_PATH_INVALID", "Configured Render CA secret path is invalid")
+
+    try:
+        path = Path(path_value)
+    except Exception:
+        raise _CaConfigurationError("CA_PATH_INVALID", "Configured CA bundle path is invalid") from None
+    if not path.is_absolute():
+        raise _CaConfigurationError("CA_PATH_INVALID", "PGSSLROOTCERT must be an absolute CA bundle path")
+    try:
+        _reject_link_components(path)
+        return path.resolve(strict=True)
+    except Exception:
+        raise _CaConfigurationError(
+            "CA_PATH_INVALID", "Symlinked or inaccessible CA bundle paths are not allowed"
+        ) from None
 
 
 @dataclass(frozen=True)
@@ -1079,17 +1137,7 @@ def _extract_pem_certificates(bundle: bytes) -> list[bytes]:
 
 def _read_validated_ca_bundle(path_value: str, fingerprint_value: str | None) -> tuple[Path, bytes, str]:
     try:
-        path = Path(path_value)
-    except Exception:
-        raise _CaConfigurationError("CA_PATH_INVALID", "Configured CA bundle path is invalid") from None
-    if not path.is_absolute():
-        raise _CaConfigurationError("CA_PATH_INVALID", "PGSSLROOTCERT must be an absolute CA bundle path")
-    try:
-        _reject_link_components(path)
-    except Exception:
-        raise _CaConfigurationError("CA_PATH_INVALID", "Symlinked or inaccessible CA bundle paths are not allowed") from None
-    try:
-        resolved = path.resolve(strict=True)
+        resolved = _resolve_ca_bundle_path(path_value)
         if not resolved.is_file():
             raise _CaConfigurationError("CA_PATH_INVALID", "Configured CA bundle is not a regular file")
         bundle = resolved.read_bytes()

@@ -168,7 +168,9 @@ def production_ca_diagnostic(environment: Mapping[str, str] | None = None) -> di
 
     if path_value:
         try:
-            path = Path(path_value)
+            from scripts import run_production_migrations as migration_runner
+
+            path = migration_runner._resolve_ca_bundle_path(path_value)
             file_info = path.lstat()
             file_exists = True
             is_reparse_point = bool(
@@ -183,7 +185,7 @@ def production_ca_diagnostic(environment: Mapping[str, str] | None = None) -> di
             if regular_file:
                 bundle = path.read_bytes()
                 file_readable = True
-        except (OSError, ValueError, TypeError):
+        except Exception:
             pass
 
     if bundle is not None and len(pin_value) == 64:

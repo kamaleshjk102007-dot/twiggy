@@ -119,6 +119,27 @@ def test_production_ca_diagnostic_reports_only_safe_fields_for_valid_bundle(tmp_
     assert fingerprint not in repr(diagnostic)
 
 
+def test_production_ca_diagnostic_resolves_render_secret_file_safely(tmp_path, monkeypatch):
+    root = tmp_path / "render-secrets"
+    root.mkdir()
+    path = root / "mozilla-cacert.pem"
+    fingerprint = _ca_file(path)
+    monkeypatch.setattr(runner, "_RENDER_SECRETS_ROOT", root)
+
+    diagnostic = config.production_ca_diagnostic(
+        _ca_environment("/etc/secrets/mozilla-cacert.pem", fingerprint)
+    )
+
+    assert diagnostic == {
+        "file_exists": True,
+        "file_readable": True,
+        "regular_file": True,
+        "sha256_match": True,
+        "validation_category": "CA_VALIDATION_OK",
+    }
+    assert str(path) not in repr(diagnostic)
+
+
 @pytest.mark.parametrize(
     ("file_state", "expected_category", "expected_exists", "expected_readable", "expected_regular", "expected_pin"),
     [
